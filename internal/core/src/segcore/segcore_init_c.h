@@ -117,6 +117,18 @@ void
 SegcoreSetPreferFieldDataWhenIndexHasRawData(const bool value);
 
 void
+SegcoreSetUseTakeForRefine(const bool value);
+
+bool
+SegcoreGetUseTakeForRefine();
+
+void
+SegcoreSetUseDirectIOForTake(const bool value);
+
+bool
+SegcoreGetUseDirectIOForTake();
+
+void
 SegcoreSetLazyColumnGroupEnabled(const bool value);
 
 bool

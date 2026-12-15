@@ -4610,12 +4610,14 @@ type queryNodeConfig struct {
 	PartialResultRequiredDataRatio ParamItem `refreshable:"true"`
 
 	// output fields take
-	InternalCollectionUseTakeForOutput ParamItem `refreshable:"true"`
-	ExternalCollectionUseTakeForOutput ParamItem `refreshable:"true"`
-	TakeForOutputResultCountLimit      ParamItem `refreshable:"true"`
-	ExternalCollectionSamplePerSegment ParamItem `refreshable:"true"`
-	ExternalCollectionSampleRows       ParamItem `refreshable:"true"`
-	ExternalCollectionRawDataFactor    ParamItem `refreshable:"true"`
+	InternalCollectionUseTakeForOutput   ParamItem `refreshable:"true"`
+	InternalCollectionUseTakeForRefine   ParamItem `refreshable:"false"`
+	InternalCollectionUseDirectIOForTake ParamItem `refreshable:"false"`
+	ExternalCollectionUseTakeForOutput   ParamItem `refreshable:"true"`
+	TakeForOutputResultCountLimit        ParamItem `refreshable:"true"`
+	ExternalCollectionSamplePerSegment   ParamItem `refreshable:"true"`
+	ExternalCollectionSampleRows         ParamItem `refreshable:"true"`
+	ExternalCollectionRawDataFactor      ParamItem `refreshable:"true"`
 }
 
 func formatDurationWithMillisecondFallback(v string) string {
@@ -6164,6 +6166,24 @@ user-task-polling:
 		Export:       false,
 	}
 	p.InternalCollectionUseTakeForOutput.Init(base.mgr)
+
+	p.InternalCollectionUseTakeForRefine = ParamItem{
+		Key:          "queryNode.internalCollection.useTakeForRefine",
+		Version:      "3.0.7",
+		DefaultValue: "false",
+		Doc:          "Fetch candidate codes by row during Cardinal Tiered refinement. Requires a QueryNode restart.",
+		Export:       true,
+	}
+	p.InternalCollectionUseTakeForRefine.Init(base.mgr)
+
+	p.InternalCollectionUseDirectIOForTake = ParamItem{
+		Key:          "queryNode.internalCollection.useDirectIOForTake",
+		Version:      "3.0.7",
+		DefaultValue: "false",
+		Doc:          "Use O_DIRECT for cached mmap files during output or refinement Take. Requires a QueryNode restart.",
+		Export:       true,
+	}
+	p.InternalCollectionUseDirectIOForTake.Init(base.mgr)
 
 	p.ExternalCollectionUseTakeForOutput = ParamItem{
 		Key:          "queryNode.externalCollection.useTakeForOutput",

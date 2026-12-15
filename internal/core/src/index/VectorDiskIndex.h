@@ -24,6 +24,9 @@
 
 namespace milvus::index {
 
+void
+ApplyTakeLoadConfig(const IndexType& index_type, Config& load_config);
+
 template <typename T>
 class VectorDiskAnnIndex : public VectorIndex {
  public:

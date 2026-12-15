@@ -168,6 +168,33 @@ func TestSetupCoreConfigChangeCallback(t *testing.T) {
 	assert.Equal(t, fallbackRatio, fanoutCoefficient)
 }
 
+func TestTakeConfigAtStartup(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	refine := &pt.QueryNodeCfg.InternalCollectionUseTakeForRefine
+	directIO := &pt.QueryNodeCfg.InternalCollectionUseDirectIOForTake
+	prevRefine, prevDirectIO := refine.GetValue(), directIO.GetValue()
+	t.Cleanup(func() {
+		assert.NoError(t, pt.Save(refine.Key, prevRefine))
+		assert.NoError(t, pt.Save(directIO.Key, prevDirectIO))
+		initTakeConfig(pt)
+	})
+
+	for _, values := range [][2]string{{"false", "false"}, {"true", "false"}, {"false", "true"}, {"true", "true"}} {
+		beforeRefine, beforeDirectIO := getTakeConfig()
+		assert.NoError(t, pt.Save(refine.Key, values[0]))
+		assert.NoError(t, pt.Save(directIO.Key, values[1]))
+		// Changes are picked up only by QueryNode initialization.
+		gotRefine, gotDirectIO := getTakeConfig()
+		assert.Equal(t, beforeRefine, gotRefine)
+		assert.Equal(t, beforeDirectIO, gotDirectIO)
+		initTakeConfig(pt)
+		gotRefine, gotDirectIO = getTakeConfig()
+		assert.Equal(t, values[0] == "true", gotRefine)
+		assert.Equal(t, values[1] == "true", gotDirectIO)
+	}
+}
+
 func TestLazyColumnGroupHotUpdate(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()

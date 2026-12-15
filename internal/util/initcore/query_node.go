@@ -90,6 +90,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	cMaxGroupByGroups := C.int64_t(paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64())
 	C.SegcoreSetMaxGroupByGroups(cMaxGroupByGroups)
 
+	initTakeConfig(paramtable.Get())
 	SyncPreferFieldDataWhenIndexHasRawData(ctx, paramtable.Get())
 	SyncEnableGrowingSourceFlush(ctx, paramtable.Get())
 
@@ -250,6 +251,15 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	// init paramtable change callback for core related config
 	SetupCoreConfigChangelCallback()
 	return InitPluginLoader()
+}
+
+func initTakeConfig(params *paramtable.ComponentParam) {
+	C.SegcoreSetUseTakeForRefine(C.bool(params.QueryNodeCfg.InternalCollectionUseTakeForRefine.GetAsBool()))
+	C.SegcoreSetUseDirectIOForTake(C.bool(params.QueryNodeCfg.InternalCollectionUseDirectIOForTake.GetAsBool()))
+}
+
+func getTakeConfig() (refine, directIO bool) {
+	return bool(C.SegcoreGetUseTakeForRefine()), bool(C.SegcoreGetUseDirectIOForTake())
 }
 
 // SyncPreferFieldDataWhenIndexHasRawData pushes the current paramtable value

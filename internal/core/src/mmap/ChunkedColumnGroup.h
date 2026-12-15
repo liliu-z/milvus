@@ -356,6 +356,11 @@ class ProxyChunkColumn : public ChunkedColumnInterface {
         return group_->IsMaterialized();
     }
 
+    const ChunkedColumnGroup&
+    Group() const {
+        return *group_;
+    }
+
     bool
     IsInMultiFieldColumnGroup() const override {
         return group_->NumFieldsInGroup() > 1;

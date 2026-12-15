@@ -53,6 +53,7 @@
 #include "opentelemetry/trace/span.h"
 #include "opentelemetry/trace/tracer.h"
 #include "pb/common.pb.h"
+#include "segcore/SegcoreConfig.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/LocalChunkManagerSingleton.h"
 #include "storage/ThreadPools.h"
@@ -1042,6 +1043,25 @@ VectorDiskAnnIndex<T>::CleanLocalData() {
     file_manager_->RemoveRawDataFiles();
 }
 
+void
+ApplyTakeLoadConfig(const IndexType& index_type, Config& load_config) {
+    // These keys belong to the QueryNode, even when supplied in index params.
+    constexpr auto refine = "use_take_for_refine";
+    constexpr auto direct = "use_direct_io_for_take";
+    load_config.erase(refine);
+    load_config.erase(direct);
+    if (index_type != knowhere::IndexEnum::INDEX_CARDINAL_TIERED) {
+        return;
+    }
+    const auto& config = segcore::SegcoreConfig::default_config();
+    if (config.get_use_take_for_refine()) {
+        load_config[refine] = true;
+    }
+    if (config.get_use_direct_io_for_take()) {
+        load_config[direct] = true;
+    }
+}
+
 template <typename T>
 inline knowhere::Json
 VectorDiskAnnIndex<T>::update_load_json(const Config& config) {
@@ -1051,6 +1071,7 @@ VectorDiskAnnIndex<T>::update_load_json(const Config& config) {
     // set data path
     auto local_index_path_prefix = file_manager_->GetLocalIndexObjectPrefix();
     load_config[DISK_ANN_PREFIX_PATH] = local_index_path_prefix;
+    ApplyTakeLoadConfig(GetIndexType(), load_config);
 
     if (GetIndexType() == knowhere::IndexEnum::INDEX_DISKANN) {
         // set base info

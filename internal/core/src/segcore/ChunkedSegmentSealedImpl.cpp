@@ -9702,22 +9702,36 @@ ChunkedSegmentSealedImpl::FillTargetEntry(const query::Plan* plan,
 
 // ---- Shared helpers for TryTakeForRetrieve / TryTakeForSearch ----
 
-static inline void
+static void
 LogTakeFallback(const char* caller_tag,
                 int64_t segment_id,
                 int64_t rows,
                 size_t unique_rows,
                 size_t field_count,
-                std::string_view reason) {
-    LOG_INFO(
-        "[TakeAPI] {} fallback to bulk_subscript for segment {}: "
-        "reason={}, rows={}, unique_rows={}, fields={}",
-        caller_tag,
-        segment_id,
-        reason,
-        rows,
-        unique_rows,
-        field_count);
+                const char* reason,
+                std::string_view detail = {}) {
+    // Keep labels bounded. Field names and storage errors belong in logs only.
+    milvus::monitor::internal_core_take_bulk_fallback_total_family
+        .Add({{"reason", reason}})
+        .Increment();
+    static std::atomic<int64_t> last_log{0};
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+                   .count();
+    auto last = last_log.load(std::memory_order_relaxed);
+    if (now - last >= 10 && last_log.compare_exchange_strong(
+                                last, now, std::memory_order_relaxed)) {
+        LOG_WARN(
+            "[TakeAPI] {} fallback to bulk_subscript for segment {}: "
+            "reason={}, rows={}, unique_rows={}, fields={}, detail={}",
+            caller_tag,
+            segment_id,
+            reason,
+            rows,
+            unique_rows,
+            field_count,
+            detail);
+    }
 }
 
 static bool
@@ -10255,42 +10269,95 @@ ChunkedSegmentSealedImpl::ArrowToDataArray(
 std::shared_ptr<arrow::Table>
 ChunkedSegmentSealedImpl::ExecuteTake(
     const std::shared_ptr<const PublishedSegmentState>& snapshot,
-    const std::vector<int64_t>& unique_offsets,
+    const TakeContext& ctx,
     const std::shared_ptr<std::vector<std::string>>& needed_columns,
     const char* caller_tag,
     double& elapsed_ms,
     milvus::OpContext* op_ctx) const {
-    // reader_->take() issues remote reads and can take seconds under slow
-    // object storage. Bail out if the upstream reduce has already been
-    // cancelled so we don't waste IO on a doomed request. caller_tag is a
-    // short static string ("search" / "retrieve"); pass it directly to
-    // avoid an extra fmt::format allocation on every call.
     segcore::CheckCancellation(op_ctx, id_, caller_tag);
+    using Clock = std::chrono::steady_clock;
+    auto measure = [&](auto&& read) {
+        auto start = Clock::now();
+        auto result = read();
+        elapsed_ms +=
+            std::chrono::duration<double, std::milli>(Clock::now() - start)
+                .count();
+        return result;
+    };
+    auto fallback = [&](const char* reason, std::string_view detail = {}) {
+        LogTakeFallback(caller_tag,
+                        id_,
+                        ctx.result_mapping.size(),
+                        ctx.unique_offsets.size(),
+                        needed_columns->size(),
+                        reason,
+                        detail);
+        return nullptr;
+    };
 
-    auto reader = snapshot != nullptr && snapshot->runtime != nullptr
-                      ? snapshot->runtime->reader
-                      : nullptr;
+    auto projection = needed_columns;
+    std::shared_ptr<arrow::Table> local;
+    if (SegcoreConfig::default_config().get_use_direct_io_for_take() &&
+        !snapshot->schema->is_external_collection() && snapshot->runtime) {
+        local = measure([&] {
+            return TakeFromMmap(
+                *snapshot, ctx.unique_offsets, *needed_columns, op_ctx);
+        });
+        if (local) {
+            if (local->num_columns() == needed_columns->size()) {
+                return local;
+            }
+            projection = std::make_shared<std::vector<std::string>>();
+            for (const auto& name : *needed_columns) {
+                if (!local->GetColumnByName(name)) {
+                    projection->push_back(name);
+                }
+            }
+        }
+        segcore::CheckCancellation(op_ctx, id_, caller_tag);
+    }
+
+    auto reader = snapshot->runtime ? snapshot->runtime->reader : nullptr;
     if (!reader) {
-        LOG_WARN("[TakeAPI] {} reader is null for segment {}", caller_tag, id_);
-        return nullptr;
+        return fallback("no_reader");
     }
 
-    // Reader::take() itself is not thread-safe, so serialize only the call,
-    // while the reader object lifetime is owned by the captured runtime snapshot.
-    std::lock_guard<std::mutex> lock(reader_mutex_);
-    auto take_start = std::chrono::high_resolution_clock::now();
-    auto result = reader->take(unique_offsets, 1, needed_columns);
-    elapsed_ms = std::chrono::duration<double, std::milli>(
-                     std::chrono::high_resolution_clock::now() - take_start)
-                     .count();
+    // Only Reader::take needs serialization. No local pins survive this far.
+    auto result = [&] {
+        std::lock_guard<std::mutex> lock(reader_mutex_);
+        milvus::monitor::internal_core_take_columns_remote.Increment(
+            projection->size());
+        milvus::monitor::internal_core_take_rows_remote.Increment(
+            projection->size() * ctx.unique_offsets.size());
+        return measure(
+            [&] { return reader->take(ctx.unique_offsets, 1, projection); });
+    }();
     if (!result.ok()) {
-        LOG_WARN("[TakeAPI] {} take() failed for segment {}: {}",
-                 caller_tag,
-                 id_,
-                 result.status().ToString());
-        return nullptr;
+        return fallback("reader_error", result.status().ToString());
     }
-    return *result;
+    auto remote = *result;
+    if (!remote) {
+        return fallback("no_table");
+    }
+    if (!local) {
+        return remote;
+    }
+    if (remote->num_rows() != local->num_rows()) {
+        return fallback("row_count_mismatch");
+    }
+    arrow::FieldVector fields;
+    std::vector<std::shared_ptr<arrow::ChunkedArray>> columns;
+    for (const auto& name : *needed_columns) {
+        const auto& source = local->GetColumnByName(name) ? local : remote;
+        auto index = source->schema()->GetFieldIndex(name);
+        if (index < 0) {
+            return fallback("missing_column", name);
+        }
+        fields.push_back(source->field(index));
+        columns.push_back(source->column(index));
+    }
+    return arrow::Table::Make(arrow::schema(std::move(fields)),
+                              std::move(columns));
 }
 
 // ---- End shared helpers ----
@@ -10351,6 +10418,13 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
             // Default-filled historical columns have no remote projection.
             // Use the regular output path for the entire request so no field
             // disappears from the positional result schema.
+            LogTakeFallback("retrieve",
+                            id_,
+                            size,
+                            0,
+                            plan->field_ids_.size(),
+                            "missing_manifest_column",
+                            column_name);
             return false;
         }
         take_field_ids.push_back(field_id);
@@ -10370,24 +10444,14 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
                         size,
                         ctx.unique_offsets.size(),
                         take_field_ids.size(),
-                        "reject remote vector output enabled");
+                        "reject_remote_vector");
         return false;
     }
 
     double take_elapsed_ms = 0;
-    auto table = ExecuteTake(snapshot,
-                             ctx.unique_offsets,
-                             needed_columns,
-                             "retrieve",
-                             take_elapsed_ms,
-                             op_ctx);
+    auto table = ExecuteTake(
+        snapshot, ctx, needed_columns, "retrieve", take_elapsed_ms, op_ctx);
     if (!table) {
-        LogTakeFallback("retrieve",
-                        id_,
-                        size,
-                        ctx.unique_offsets.size(),
-                        take_field_ids.size(),
-                        "take returned no table");
         return false;
     }
 
@@ -10422,17 +10486,13 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
         }
         auto col = table->GetColumnByName(column_name);
         if (!col || col->num_chunks() == 0) {
-            LOG_WARN(
-                "[TakeAPI] column '{}' not found in take result for "
-                "segment {}",
-                column_name,
-                id_);
             LogTakeFallback("retrieve",
                             id_,
                             size,
                             ctx.unique_offsets.size(),
                             take_field_ids.size(),
-                            fmt::format("missing column '{}'", column_name));
+                            "missing_column",
+                            column_name);
             return false;
         }
         if (col->num_chunks() == 1) {
@@ -10440,16 +10500,13 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
         } else {
             auto combined_result = arrow::Concatenate(col->chunks());
             if (!combined_result.ok()) {
-                LOG_WARN("[TakeAPI] concatenate failed: {}",
-                         combined_result.status().ToString());
-                LogTakeFallback(
-                    "retrieve",
-                    id_,
-                    size,
-                    ctx.unique_offsets.size(),
-                    take_field_ids.size(),
-                    fmt::format("concatenate failed: {}",
-                                combined_result.status().ToString()));
+                LogTakeFallback("retrieve",
+                                id_,
+                                size,
+                                ctx.unique_offsets.size(),
+                                take_field_ids.size(),
+                                "concatenate_error",
+                                combined_result.status().ToString());
                 return false;
             }
             combined_arrays[fi] = *combined_result;
@@ -10531,14 +10588,13 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
             field_meta.get_data_type() == DataType::TEXT) {
             auto path_it = snapshot->runtime->text_lob_paths.find(field_id);
             if (path_it == snapshot->runtime->text_lob_paths.end()) {
-                LogTakeFallback(
-                    "retrieve",
-                    id_,
-                    size,
-                    ctx.unique_offsets.size(),
-                    take_field_ids.size(),
-                    fmt::format("missing TEXT LOB path for field {}",
-                                field_id.get()));
+                LogTakeFallback("retrieve",
+                                id_,
+                                size,
+                                ctx.unique_offsets.size(),
+                                take_field_ids.size(),
+                                "missing_text_lob",
+                                std::to_string(field_id.get()));
                 results->clear_fields_data();
                 results->clear_ids();
                 return false;
@@ -10552,17 +10608,13 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
                                            dynamic_field_names,
                                            text_lob_path);
         if (!data_array) {
-            LOG_WARN(
-                "[TakeAPI] unsupported data type {} for field '{}', "
-                "falling back",
-                static_cast<int>(field_meta.get_data_type()),
-                take_column_names[fi]);
             LogTakeFallback(
                 "retrieve",
                 id_,
                 size,
                 ctx.unique_offsets.size(),
                 take_field_ids.size(),
+                "unsupported_type",
                 fmt::format("unsupported data type {} for column '{}'",
                             static_cast<int>(field_meta.get_data_type()),
                             take_column_names[fi]));
@@ -10657,6 +10709,13 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
             // Default-filled historical columns have no remote projection.
             // Use the regular output path for the entire request so no field
             // disappears from the positional result schema.
+            LogTakeFallback("search",
+                            id_,
+                            size,
+                            0,
+                            plan->target_entries_.size(),
+                            "missing_manifest_column",
+                            column_name);
             return false;
         }
         take_field_ids.push_back(field_id);
@@ -10677,24 +10736,14 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                         size,
                         ctx.unique_offsets.size(),
                         take_field_ids.size(),
-                        "reject remote vector output enabled");
+                        "reject_remote_vector");
         return false;
     }
 
     double take_elapsed_ms = 0;
-    auto table = ExecuteTake(snapshot,
-                             ctx.unique_offsets,
-                             needed_columns,
-                             "search",
-                             take_elapsed_ms,
-                             op_ctx);
+    auto table = ExecuteTake(
+        snapshot, ctx, needed_columns, "search", take_elapsed_ms, op_ctx);
     if (!table) {
-        LogTakeFallback("search",
-                        id_,
-                        size,
-                        ctx.unique_offsets.size(),
-                        take_field_ids.size(),
-                        "take returned no table");
         return false;
     }
 
@@ -10718,15 +10767,13 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
         auto column_name = take_column_names[fi];
         auto col = table->GetColumnByName(column_name);
         if (!col || col->num_chunks() == 0) {
-            LOG_WARN("[TakeAPI] search column '{}' not found for segment {}",
-                     column_name,
-                     id_);
             LogTakeFallback("search",
                             id_,
                             size,
                             ctx.unique_offsets.size(),
                             take_field_ids.size(),
-                            fmt::format("missing column '{}'", column_name));
+                            "missing_column",
+                            column_name);
             return false;
         }
 
@@ -10739,14 +10786,13 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
         } else {
             auto combined_result = arrow::Concatenate(col->chunks());
             if (!combined_result.ok()) {
-                LogTakeFallback(
-                    "search",
-                    id_,
-                    size,
-                    ctx.unique_offsets.size(),
-                    take_field_ids.size(),
-                    fmt::format("concatenate failed: {}",
-                                combined_result.status().ToString()));
+                LogTakeFallback("search",
+                                id_,
+                                size,
+                                ctx.unique_offsets.size(),
+                                take_field_ids.size(),
+                                "concatenate_error",
+                                combined_result.status().ToString());
                 return false;
             }
             arr = *combined_result;
@@ -10773,14 +10819,13 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
             field_meta.get_data_type() == DataType::TEXT) {
             auto path_it = snapshot->runtime->text_lob_paths.find(field_id);
             if (path_it == snapshot->runtime->text_lob_paths.end()) {
-                LogTakeFallback(
-                    "search",
-                    id_,
-                    size,
-                    ctx.unique_offsets.size(),
-                    take_field_ids.size(),
-                    fmt::format("missing TEXT LOB path for field {}",
-                                field_id.get()));
+                LogTakeFallback("search",
+                                id_,
+                                size,
+                                ctx.unique_offsets.size(),
+                                take_field_ids.size(),
+                                "missing_text_lob",
+                                std::to_string(field_id.get()));
                 results.output_fields_data_.clear();
                 return false;
             }
@@ -10793,17 +10838,13 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                                            dynamic_field_names,
                                            text_lob_path);
         if (!data_array) {
-            LOG_WARN(
-                "[TakeAPI] search: unsupported type {} for '{}', "
-                "falling back",
-                static_cast<int>(field_meta.get_data_type()),
-                column_name);
             LogTakeFallback(
                 "search",
                 id_,
                 size,
                 ctx.unique_offsets.size(),
                 take_field_ids.size(),
+                "unsupported_type",
                 fmt::format("unsupported data type {} for column '{}'",
                             static_cast<int>(field_meta.get_data_type()),
                             column_name));

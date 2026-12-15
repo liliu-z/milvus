@@ -67,6 +67,16 @@ class ChunkMmapGuard {
         return !file_path_.empty();
     }
 
+    const std::string&
+    file_path() const {
+        return file_path_;
+    }
+
+    size_t
+    size() const {
+        return mmap_size_;
+    }
+
  private:
     char* mmap_ptr_;
     size_t mmap_size_;
@@ -120,6 +130,11 @@ class Chunk {
     const char*
     RawData() const {
         return data_;
+    }
+
+    const ChunkMmapGuard*
+    MmapGuard() const {
+        return chunk_mmap_guard_.get();
     }
 
     virtual bool

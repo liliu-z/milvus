@@ -278,6 +278,26 @@ class SegcoreConfig {
     }
 
     void
+    set_use_take_for_refine(bool value) {
+        use_take_for_refine_ = value;
+    }
+
+    bool
+    get_use_take_for_refine() const {
+        return use_take_for_refine_;
+    }
+
+    void
+    set_use_direct_io_for_take(bool value) {
+        use_direct_io_for_take_ = value;
+    }
+
+    bool
+    get_use_direct_io_for_take() const {
+        return use_direct_io_for_take_;
+    }
+
+    void
     set_reject_remote_vector_output(bool value) {
         reject_remote_vector_output_ = value;
     }
@@ -356,6 +376,8 @@ class SegcoreConfig {
     inline static bool enable_gis_split_fusion_ = false;
     inline static bool prefer_field_data_when_index_has_raw_data_ = false;
     inline static std::atomic<bool> lazy_column_group_enabled_ = false;
+    inline static bool use_take_for_refine_ = false;
+    inline static bool use_direct_io_for_take_ = false;
     inline static bool reject_remote_vector_output_ = false;
     inline static float interim_index_mem_expansion_rate_ = 1.15f;
     inline static int64_t max_group_by_groups_ = kDefaultMaxGroupByGroups;

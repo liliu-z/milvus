@@ -59,6 +59,54 @@ std::map<std::string, std::string> removeSucMap = {
 std::map<std::string, std::string> removeFailMap = {
     {"persistent_data_op_type", "remove"}, {"status", "fail"}};
 
+// Output Take metrics
+static const prometheus::Labels takeLocal{{"source", "local"}};
+static const prometheus::Labels takeRemote{{"source", "remote"}};
+DEFINE_PROMETHEUS_COUNTER_FAMILY(
+    internal_core_take_rows_total,
+    "[cpp]Unique rows per output column read locally or requested remotely");
+DEFINE_PROMETHEUS_COUNTER(internal_core_take_rows_local,
+                          internal_core_take_rows_total,
+                          takeLocal);
+DEFINE_PROMETHEUS_COUNTER(internal_core_take_rows_remote,
+                          internal_core_take_rows_total,
+                          takeRemote);
+DEFINE_PROMETHEUS_COUNTER_FAMILY(
+    internal_core_take_columns_total,
+    "[cpp]Output columns read locally or requested remotely");
+DEFINE_PROMETHEUS_COUNTER(internal_core_take_columns_local,
+                          internal_core_take_columns_total,
+                          takeLocal);
+DEFINE_PROMETHEUS_COUNTER(internal_core_take_columns_remote,
+                          internal_core_take_columns_total,
+                          takeRemote);
+DEFINE_PROMETHEUS_COUNTER_FAMILY(internal_core_take_pread_total,
+                                 "[cpp]Direct pread attempts");
+DEFINE_PROMETHEUS_COUNTER(internal_core_take_pread,
+                          internal_core_take_pread_total,
+                          {});
+DEFINE_PROMETHEUS_COUNTER_FAMILY(
+    internal_core_take_aligned_bytes_total,
+    "[cpp]Aligned bytes requested by direct pread");
+DEFINE_PROMETHEUS_COUNTER(internal_core_take_aligned_bytes,
+                          internal_core_take_aligned_bytes_total,
+                          {});
+DEFINE_PROMETHEUS_COUNTER_FAMILY(
+    internal_core_take_direct_io_fallback_total,
+    "[cpp]Columns retried remotely after a local read failure");
+DEFINE_PROMETHEUS_COUNTER(internal_core_take_direct_io_fallback,
+                          internal_core_take_direct_io_fallback_total,
+                          {});
+DEFINE_PROMETHEUS_COUNTER_FAMILY(
+    internal_core_take_pin_reload_total,
+    "[cpp]Pins that loaded a previously cached output cell");
+DEFINE_PROMETHEUS_COUNTER(internal_core_take_pin_reload,
+                          internal_core_take_pin_reload_total,
+                          {});
+DEFINE_PROMETHEUS_COUNTER_FAMILY(
+    internal_core_take_bulk_fallback_total,
+    "[cpp]Output Take fallbacks to bulk_subscript by reason");
+
 DEFINE_PROMETHEUS_HISTOGRAM_FAMILY(internal_storage_kv_size,
                                    "[cpp]kv size stats")
 DEFINE_PROMETHEUS_HISTOGRAM(internal_storage_kv_size_get,

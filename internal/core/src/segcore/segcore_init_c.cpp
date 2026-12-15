@@ -121,6 +121,30 @@ SegcoreSetPreferFieldDataWhenIndexHasRawData(const bool value) {
 }
 
 extern "C" void
+SegcoreSetUseTakeForRefine(const bool value) {
+    milvus::segcore::SegcoreConfig::default_config().set_use_take_for_refine(
+        value);
+}
+
+extern "C" bool
+SegcoreGetUseTakeForRefine() {
+    return milvus::segcore::SegcoreConfig::default_config()
+        .get_use_take_for_refine();
+}
+
+extern "C" void
+SegcoreSetUseDirectIOForTake(const bool value) {
+    milvus::segcore::SegcoreConfig::default_config().set_use_direct_io_for_take(
+        value);
+}
+
+extern "C" bool
+SegcoreGetUseDirectIOForTake() {
+    return milvus::segcore::SegcoreConfig::default_config()
+        .get_use_direct_io_for_take();
+}
+
+extern "C" void
 SegcoreSetLazyColumnGroupEnabled(const bool value) {
     milvus::segcore::SegcoreConfig::default_config()
         .set_lazy_column_group_enabled(value);

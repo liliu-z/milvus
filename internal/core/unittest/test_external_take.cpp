@@ -23,15 +23,23 @@
 #include <arrow/compute/api.h>
 #include <arrow/table.h>
 #include <arrow/type.h>
+#include <fcntl.h>
+#include <folly/File.h>
 #include <folly/ScopeGuard.h>
 #include <folly/system/ThreadName.h>
+#include <unistd.h>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <vector>
@@ -46,12 +54,14 @@
 #include "common/VirtualPK.h"
 #include "futures/Executor.h"
 #include "gtest/gtest.h"
+#include "index/VectorDiskIndex.h"
 #include "knowhere/comp/index_param.h"
 #include "milvus-storage/lob_column/lob_reference.h"
 #include "milvus-storage/filesystem/gcp/gcp_broker_credential_provider.h"
 #include "milvus-storage/filesystem/gcp/gcp_credential_provider.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
+#include "mmap/ChunkedColumnGroup.h"
 #include "monitor/Monitor.h"
 #include "query/PlanImpl.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
@@ -64,7 +74,9 @@
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 #include "test_utils/cachinglayer_test_utils.h"
+#include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
+#include "test_utils/ManifestTestUtil.h"
 #include "test_utils/output_field_test_utils.h"
 
 using namespace milvus;
@@ -2080,6 +2092,469 @@ TEST(ExternalTakeTest, FillTargetEntry_DelegatesToTake) {
     ASSERT_EQ(str_arr->scalars().string_data().data_size(), 2);
     EXPECT_EQ(str_arr->scalars().string_data().data(0), "row_0");
     EXPECT_EQ(str_arr->scalars().string_data().data(1), "row_3");
+}
+
+TEST(InternalTakeTest, TieredLoadKeysAreOwnedByQueryNode) {
+    auto& config = SegcoreConfig::default_config();
+    const auto old_refine = config.get_use_take_for_refine();
+    const auto old_direct = config.get_use_direct_io_for_take();
+    auto restore = folly::makeGuard([&] {
+        config.set_use_take_for_refine(old_refine);
+        config.set_use_direct_io_for_take(old_direct);
+    });
+    const Config original = {{"index_prefix", "prefix"}, {"dim", 128}};
+    for (bool refine : {false, true}) {
+        for (bool direct : {false, true}) {
+            config.set_use_take_for_refine(refine);
+            config.set_use_direct_io_for_take(direct);
+            for (auto type : {knowhere::IndexEnum::INDEX_CARDINAL_TIERED,
+                              knowhere::IndexEnum::INDEX_DISKANN}) {
+                Config expected = original;
+                if (IndexType(type) ==
+                    knowhere::IndexEnum::INDEX_CARDINAL_TIERED) {
+                    if (refine) {
+                        expected["use_take_for_refine"] = true;
+                    }
+                    if (direct) {
+                        expected["use_direct_io_for_take"] = true;
+                    }
+                }
+                for (bool injected : {false, true}) {
+                    Config input = original;
+                    if (injected) {
+                        input["use_take_for_refine"] = !refine;
+                        input["use_direct_io_for_take"] = !direct;
+                    }
+                    milvus::index::ApplyTakeLoadConfig(type, input);
+                    EXPECT_EQ(input.dump(), expected.dump());
+                }
+            }
+        }
+    }
+}
+
+bool
+SupportsTakeDirectIO() {
+#ifdef O_DIRECT
+    auto path = TestMmapPath + "take_direct_probe";
+    auto cleanup = folly::makeGuard([&] { ::unlink(path.c_str()); });
+    folly::File file(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    alignas(4096) char buffer[4096] = {};
+    EXPECT_EQ(::write(file.fd(), buffer, sizeof(buffer)), sizeof(buffer));
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    if (fd < 0) {
+        EXPECT_TRUE(errno == EINVAL || errno == EOPNOTSUPP) << strerror(errno);
+        return false;
+    }
+    folly::File direct(fd, true);
+    auto n = ::pread(fd, buffer, sizeof(buffer), 0);
+    if (n < 0 && (errno == EINVAL || errno == EOPNOTSUPP)) {
+        return false;
+    }
+    EXPECT_EQ(n, sizeof(buffer));
+    return n == sizeof(buffer);
+#else
+    return false;
+#endif
+}
+
+// Keep the real V3 manifest, chunk reader and mmap cells. Replace only the
+// output reader when we need to inspect the exact remote projection.
+class ProjectionReader : public MockTakeReader {
+ public:
+    using MockTakeReader::MockTakeReader;
+    std::vector<std::string> projection;
+    std::vector<int64_t> rows;
+
+    arrow::Result<std::shared_ptr<arrow::Table>>
+    take(const std::vector<int64_t>& indices,
+         size_t parallelism,
+         const std::shared_ptr<std::vector<std::string>>& names) override {
+        projection = *names;
+        rows = indices;
+        return MockTakeReader::take(indices, parallelism, names);
+    }
+};
+
+struct MmapTakeSegment {
+    static constexpr int64_t kRows = 517;
+    static constexpr int64_t kDim = 1024;
+    std::vector<int64_t> offsets{516, 2, 0, 7, 8, 2, 1, 256, 0};
+    // A manifest revision identifies immutable files, even across repeats.
+    inline static std::atomic<int64_t> next_segment_id{18345};
+    const int64_t segment_id = next_segment_id++;
+    const std::string path =
+        TestLocalPath + "direct_take_v3_" + std::to_string(segment_id);
+    const bool old_direct =
+        SegcoreConfig::default_config().get_use_direct_io_for_take();
+    SchemaPtr schema = std::make_shared<Schema>();
+    SegmentSealedUPtr holder;
+    ChunkedSegmentSealedImpl* segment = nullptr;
+    FieldId pk{0}, vec{0}, unsupported{0};
+    std::vector<FieldId> fields;
+    std::shared_ptr<arrow::Table> table;
+
+    ~MmapTakeSegment() {
+        SegcoreConfig::default_config().set_use_direct_io_for_take(old_direct);
+        holder.reset();
+        std::filesystem::remove_all(path);
+    }
+
+    void
+    Load(int64_t cell_bytes = 1) {
+        schema->AddField(FieldName("RowID"),
+                         RowFieldID,
+                         DataType::INT64,
+                         false,
+                         std::nullopt);
+        schema->AddField(FieldName("Timestamp"),
+                         TimestampFieldID,
+                         DataType::INT64,
+                         false,
+                         std::nullopt);
+        arrow::ArrayVector arrays;
+        auto numbers = [&](auto& builder, bool nullable, auto value) {
+            for (int i = 0; i < kRows; ++i) {
+                auto status = nullable && (i == 2 || i == 8)
+                                  ? builder.AppendNull()
+                                  : builder.Append(value(i));
+                ASSERT_TRUE(status.ok());
+            }
+            arrays.push_back(builder.Finish().ValueOrDie());
+        };
+        arrow::Int64Builder ints;
+        for (int i = 0; i < 2; ++i) {
+            numbers(ints, false, [](int row) { return row + 1; });
+        }
+        pk = schema->AddDebugField("pk", DataType::INT64);
+        schema->set_primary_field_id(pk);
+        fields.push_back(pk);
+        numbers(ints, false, [](int row) { return 5000000000LL + row; });
+
+        auto add = [&](DataType type, auto builder, auto value) {
+            auto name = "col_" + std::to_string(fields.size());
+            fields.push_back(schema->AddDebugField(name, type, true));
+            numbers(builder, true, value);
+        };
+        add(DataType::BOOL, arrow::BooleanBuilder{}, [](int i) {
+            return i % 2 != 0;
+        });
+        add(DataType::INT8, arrow::Int8Builder{}, [](int i) {
+            return i % 120 - 61;
+        });
+        add(DataType::INT16, arrow::Int16Builder{}, [](int i) {
+            return i - 301;
+        });
+        add(DataType::INT32, arrow::Int32Builder{}, [](int i) {
+            return i - 70000;
+        });
+        add(DataType::INT64, arrow::Int64Builder{}, [](int i) {
+            return i - 9000000000LL;
+        });
+        add(DataType::FLOAT, arrow::FloatBuilder{}, [](int i) {
+            return i + 0.25f;
+        });
+        add(DataType::DOUBLE, arrow::DoubleBuilder{}, [](int i) {
+            return i - 0.125;
+        });
+        for (auto type : {DataType::VARCHAR, DataType::STRING}) {
+            add(type, arrow::StringBuilder{}, [](int i) {
+                return i == 0   ? std::string()
+                       : i == 7 ? std::string(65535, 'x')
+                                : "row_" + std::to_string(i);
+            });
+        }
+        unsupported = schema->AddDebugField("ts", DataType::TIMESTAMPTZ);
+        numbers(ints, false, [](int i) { return i * 1000; });
+        vec = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, kDim, knowhere::metric::L2);
+        fields.insert(fields.begin() + 1, vec);
+        arrow::FixedSizeBinaryBuilder vectors(
+            arrow::fixed_size_binary(kDim * sizeof(float)));
+        std::vector<float> row(kDim);
+        for (int i = 0; i < kRows; ++i) {
+            std::iota(row.begin(), row.end(), i * kDim);
+            ASSERT_TRUE(
+                vectors.Append(reinterpret_cast<const uint8_t*>(row.data()))
+                    .ok());
+        }
+        arrays.push_back(vectors.Finish().ValueOrDie());
+
+        auto schema_proto = schema->ToProto();
+        auto* mmap = schema_proto.add_properties();
+        mmap->set_key(MMAP_ENABLED_KEY);
+        mmap->set_value("true");
+        schema = Schema::ParseFrom(schema_proto);
+        auto batch = arrow::RecordBatch::Make(
+            schema->ConvertToLoonArrowSchema(), kRows, arrays);
+        ASSERT_TRUE(batch->ValidateFull().ok());
+        table = arrow::Table::FromRecordBatches({batch}).ValueOrDie();
+        auto version = milvus::test::WriteRecordBatchesToV3(
+            schema,
+            path,
+            {batch},
+            milvus::test::GenerateColumnGroupPattern(schema));
+
+        // By default split the vector group at Parquet row group boundaries.
+        using namespace milvus::segcore::storagev2translator;
+        auto old_size = GetCellTargetSizeBytes();
+        auto restore =
+            folly::makeGuard([&] { SetCellTargetSizeBytes(old_size); });
+        SetCellTargetSizeBytes(cell_bytes);
+        proto::segcore::SegmentLoadInfo info;
+        info.set_segmentid(segment_id);
+        info.set_collectionid(1);
+        info.set_partitionid(1);
+        info.set_storageversion(STORAGE_V3);
+        info.set_manifest_path(
+            nlohmann::json{{"base_path", path}, {"ver", version}}.dump());
+        info.set_num_of_rows(kRows);
+        info.set_use_take_for_output(true);
+        SegcoreConfig::default_config().set_use_direct_io_for_take(true);
+        holder = CreateSealedSegment(schema, nullptr, segment_id);
+        segment = dynamic_cast<ChunkedSegmentSealedImpl*>(holder.get());
+        ASSERT_NE(segment, nullptr);
+        segment->SetLoadInfo(std::move(info));
+        milvus::tracer::TraceContext trace;
+        OpContext ctx;
+        segment->Load(trace, &ctx);
+        auto state = segment->TestGetPublishedStateSnapshot();
+        for (auto field : fields) {
+            ASSERT_TRUE(state->runtime->mmap_field_ids.count(field));
+        }
+        Group(vec).Prepare(&ctx);
+    }
+
+    ProjectionReader*
+    TrackProjection() {
+        auto reader = std::make_unique<ProjectionReader>(table);
+        auto* ptr = reader.get();
+        segment->SetReaderForTesting(std::move(reader));
+        return ptr;
+    }
+
+    const ChunkedColumnGroup&
+    Group(FieldId id) const {
+        auto state = segment->TestGetPublishedStateSnapshot();
+        return dynamic_cast<ProxyChunkColumn&>(*state->runtime->fields.at(id))
+            .Group();
+    }
+
+    std::unique_ptr<DataArray>
+    Bulk(FieldId id) const {
+        return holder->bulk_subscript(
+            nullptr, id, offsets.data(), offsets.size());
+    }
+
+    void
+    Check(FieldId id, const DataArray& actual) const {
+        SCOPED_TRACE(id.get());
+        auto expected = Bulk(id);
+        EXPECT_EQ(actual.field_id(), id.get());
+        EXPECT_EQ(actual.type(), expected->type());
+        EXPECT_EQ(actual.scalars().SerializeAsString(),
+                  expected->scalars().SerializeAsString());
+        EXPECT_EQ(actual.vectors().SerializeAsString(),
+                  expected->vectors().SerializeAsString());
+        auto& a = GetFieldDataRowValidData(actual);
+        auto& b = GetFieldDataRowValidData(*expected);
+        ASSERT_EQ(a.size(), b.size());
+        for (int i = 0; i < a.size(); ++i) {
+            EXPECT_EQ(a[i], b[i]);
+        }
+    }
+};
+
+TEST(InternalTakeTest, DirectIOAllCachedMatchesBulk) {
+    if (!SupportsTakeDirectIO()) {
+        GTEST_SKIP() << "Test filesystem does not support O_DIRECT";
+    }
+    MmapTakeSegment data;
+    ASSERT_NO_FATAL_FAILURE(data.Load());
+    for (auto field : data.fields) {
+        ASSERT_NE(data.Bulk(field), nullptr);
+    }
+    auto* reader = data.TrackProjection();
+    auto local = milvus::monitor::internal_core_take_columns_local.Value();
+    auto reads = milvus::monitor::internal_core_take_pread.Value();
+    auto bytes = milvus::monitor::internal_core_take_aligned_bytes.Value();
+    query::RetrievePlan plan(data.schema);
+    plan.field_ids_ = data.fields;
+    auto result = std::make_unique<proto::segcore::RetrieveResults>();
+    ASSERT_TRUE(data.segment->TryTakeForRetrieve(
+        &plan, result, data.offsets.data(), data.offsets.size(), false, true));
+    ASSERT_EQ(result->fields_data_size(), data.fields.size());
+    for (size_t i = 0; i < data.fields.size(); ++i) {
+        data.Check(data.fields[i], result->fields_data(i));
+    }
+    ASSERT_EQ(result->ids().int_id().data_size(), data.offsets.size());
+    for (size_t i = 0; i < data.offsets.size(); ++i) {
+        EXPECT_EQ(result->ids().int_id().data(i),
+                  5000000000LL + data.offsets[i]);
+    }
+    query::Plan search(data.schema);
+    search.target_entries_ = data.fields;
+    SearchResult output;
+    ASSERT_TRUE(data.segment->TestTryTakeForSearch(
+        &search, data.offsets.data(), data.offsets.size(), output));
+    for (auto id : data.fields) {
+        data.Check(id, *output.output_fields_data_.at(id));
+    }
+    EXPECT_EQ(reader->take_calls(), 0);
+    EXPECT_EQ(milvus::monitor::internal_core_take_columns_local.Value() - local,
+              2 * data.fields.size());
+    auto calls = milvus::monitor::internal_core_take_pread.Value() - reads;
+    EXPECT_GT(calls, 0);
+    EXPECT_EQ(
+        std::fmod(
+            milvus::monitor::internal_core_take_aligned_bytes.Value() - bytes,
+            4096),
+        0);
+
+    SegcoreConfig::default_config().set_use_direct_io_for_take(false);
+    SearchResult remote;
+    ASSERT_TRUE(data.segment->TestTryTakeForSearch(
+        &search, data.offsets.data(), data.offsets.size(), remote));
+    EXPECT_EQ(reader->take_calls(), 1);
+    EXPECT_EQ(reader->projection.size(), data.fields.size());
+    EXPECT_EQ(milvus::monitor::internal_core_take_pread.Value() - reads, calls);
+}
+
+TEST(InternalTakeTest, DirectIOMergesPagesUpToOneMiB) {
+    if (!SupportsTakeDirectIO()) {
+        GTEST_SKIP() << "Test filesystem does not support O_DIRECT";
+    }
+    MmapTakeSegment data;
+    ASSERT_NO_FATAL_FAILURE(data.Load(4 << 20));
+    ASSERT_EQ(data.Group(data.vec).num_chunks(), 1);
+    data.offsets.resize(data.kRows);
+    std::iota(data.offsets.begin(), data.offsets.end(), 0);
+    ASSERT_NE(data.Bulk(data.vec), nullptr);
+    auto reads = milvus::monitor::internal_core_take_pread.Value();
+    auto bytes = milvus::monitor::internal_core_take_aligned_bytes.Value();
+    query::Plan plan(data.schema);
+    plan.target_entries_ = {data.vec};
+    SearchResult result;
+    ASSERT_TRUE(data.segment->TestTryTakeForSearch(
+        &plan, data.offsets.data(), data.offsets.size(), result));
+    // Each vector occupies one page. A single cell spans 256 + 256 + 5 pages.
+    EXPECT_EQ(milvus::monitor::internal_core_take_pread.Value() - reads, 3);
+    EXPECT_EQ(milvus::monitor::internal_core_take_aligned_bytes.Value() - bytes,
+              data.kRows * 4096);
+    data.Check(data.vec, *result.output_fields_data_.at(data.vec));
+}
+
+TEST(InternalTakeTest, DirectIOProjectsOnlyColdAndUnsupportedColumns) {
+    if (!SupportsTakeDirectIO()) {
+        GTEST_SKIP() << "Test filesystem does not support O_DIRECT";
+    }
+    MmapTakeSegment data;
+    ASSERT_NO_FATAL_FAILURE(data.Load());
+    // Warm only the first vector cell. The whole vector column must be
+    // remote, even though some of the requested offsets hit that cell.
+    ASSERT_NE(data.Bulk(data.pk), nullptr);
+    ASSERT_NE(data.Bulk(data.unsupported), nullptr);
+    auto& group = data.Group(data.vec);
+    ASSERT_GT(group.num_chunks(), 1);
+    group.GetGroupChunk(nullptr, 0);
+    ASSERT_TRUE(group.CellsLoaded({0}));
+    ASSERT_FALSE(group.CellsLoaded({1}));
+
+    query::Plan plan(data.schema);
+    plan.target_entries_ = {data.vec, data.pk, data.unsupported};
+    // Exercise the real V3 reader before recording its projection. Neither
+    // remote Take nor the cache preflight should populate the cold cell.
+    SearchResult real;
+    ASSERT_TRUE(data.segment->TestTryTakeForSearch(
+        &plan, data.offsets.data(), data.offsets.size(), real));
+    ASSERT_FALSE(group.CellsLoaded({1}));
+    auto* reader = data.TrackProjection();
+    SearchResult result;
+    auto remote = milvus::monitor::internal_core_take_columns_remote.Value();
+    auto local = milvus::monitor::internal_core_take_columns_local.Value();
+    auto remote_rows = milvus::monitor::internal_core_take_rows_remote.Value();
+    auto local_rows = milvus::monitor::internal_core_take_rows_local.Value();
+    ASSERT_TRUE(data.segment->TestTryTakeForSearch(
+        &plan, data.offsets.data(), data.offsets.size(), result));
+    EXPECT_EQ(reader->take_calls(), 1);
+    EXPECT_EQ(reader->rows, (std::vector<int64_t>{0, 1, 2, 7, 8, 256, 516}));
+    EXPECT_EQ(
+        reader->projection,
+        (std::vector<std::string>{std::to_string(data.vec.get()),
+                                  std::to_string(data.unsupported.get())}));
+    EXPECT_FALSE(group.CellsLoaded({1}));
+    EXPECT_EQ(
+        milvus::monitor::internal_core_take_columns_remote.Value() - remote, 2);
+    EXPECT_EQ(milvus::monitor::internal_core_take_columns_local.Value() - local,
+              1);
+    EXPECT_EQ(
+        milvus::monitor::internal_core_take_rows_remote.Value() - remote_rows,
+        2 * reader->rows.size());
+    EXPECT_EQ(
+        milvus::monitor::internal_core_take_rows_local.Value() - local_rows,
+        reader->rows.size());
+    for (auto id : plan.target_entries_) {
+        data.Check(id, *real.output_fields_data_.at(id));
+        data.Check(id, *result.output_fields_data_.at(id));
+    }
+}
+
+TEST(InternalTakeTest, DirectIOFileFailureRetriesEntireColumn) {
+    if (!SupportsTakeDirectIO()) {
+        GTEST_SKIP() << "Test filesystem does not support O_DIRECT";
+    }
+    MmapTakeSegment data;
+    ASSERT_NO_FATAL_FAILURE(data.Load());
+    ASSERT_NE(data.Bulk(data.pk), nullptr);
+    ASSERT_NE(data.Bulk(data.vec), nullptr);
+    auto& group = data.Group(data.vec);
+    ASSERT_GT(group.num_chunks(), 1);
+    auto pin = group.GetGroupChunk(nullptr, group.num_chunks() - 1);
+    const auto* guard = pin.get()->GetChunkRaw(data.vec)->MmapGuard();
+    ASSERT_NE(guard, nullptr);
+    ASSERT_TRUE(std::filesystem::remove(guard->file_path()));
+    query::RetrievePlan plan(data.schema);
+    plan.field_ids_ = {data.pk, data.vec};
+    auto result = std::make_unique<proto::segcore::RetrieveResults>();
+    auto* reader = data.TrackProjection();
+    auto failures =
+        milvus::monitor::internal_core_take_direct_io_fallback.Value();
+    ASSERT_TRUE(data.segment->TryTakeForRetrieve(
+        &plan, result, data.offsets.data(), data.offsets.size(), false, true));
+    EXPECT_EQ(reader->take_calls(), 1);
+    EXPECT_EQ(reader->projection,
+              (std::vector<std::string>{std::to_string(data.vec.get())}));
+    EXPECT_EQ(milvus::monitor::internal_core_take_direct_io_fallback.Value() -
+                  failures,
+              1);
+    ASSERT_EQ(result->fields_data_size(), 2);
+    data.Check(data.pk, result->fields_data(0));
+    data.Check(data.vec, result->fields_data(1));
+
+    reader->table_.reset();
+    auto& fallbacks =
+        milvus::monitor::internal_core_take_bulk_fallback_total_family.Add(
+            {{"reason", "reader_error"}});
+    auto old_fallbacks = fallbacks.Value();
+    auto failed = std::make_unique<proto::segcore::RetrieveResults>();
+    EXPECT_FALSE(data.segment->TryTakeForRetrieve(
+        &plan, failed, data.offsets.data(), data.offsets.size(), false, true));
+    EXPECT_EQ(fallbacks.Value() - old_fallbacks, 1);
+    EXPECT_EQ(failed->fields_data_size(), 0);
+
+    // The mapping remains valid after unlink. Verify the caller can still
+    // serve both columns from bulk_subscript when both Take paths fail.
+    query::Plan search(data.schema);
+    search.target_entries_ = plan.field_ids_;
+    SearchResult output;
+    output.seg_offsets_.assign(data.offsets.begin(), data.offsets.end());
+    output.distances_.resize(data.offsets.size());
+    data.segment->TestFillTargetEntry(&search, output);
+    EXPECT_EQ(fallbacks.Value() - old_fallbacks, 2);
+    for (auto id : search.target_entries_) {
+        EXPECT_EQ(output.output_fields_data_.at(id)->SerializeAsString(),
+                  data.Bulk(id)->SerializeAsString());
+    }
 }
 
 TEST(InternalTakeTest, TryTakeForRetrieve_UsesFieldIdColumns) {
@@ -5560,6 +6035,7 @@ TEST(InjectExtfsAllowlist, NonStringExtfsValueIsRejected) {
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include "milvus-storage/filesystem/s3/s3_filesystem_producer.h"
 

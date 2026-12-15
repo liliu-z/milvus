@@ -43,6 +43,18 @@ DECLARE_PROMETHEUS_HISTOGRAM(internal_storage_download_duration);
 DECLARE_PROMETHEUS_HISTOGRAM(internal_storage_write_disk_duration);
 DECLARE_PROMETHEUS_HISTOGRAM(internal_storage_deserialize_duration);
 
+// Output Take metrics
+DECLARE_PROMETHEUS_COUNTER(internal_core_take_rows_local);
+DECLARE_PROMETHEUS_COUNTER(internal_core_take_rows_remote);
+DECLARE_PROMETHEUS_COUNTER(internal_core_take_columns_local);
+DECLARE_PROMETHEUS_COUNTER(internal_core_take_columns_remote);
+DECLARE_PROMETHEUS_COUNTER(internal_core_take_pread);
+DECLARE_PROMETHEUS_COUNTER(internal_core_take_aligned_bytes);
+DECLARE_PROMETHEUS_COUNTER(internal_core_take_direct_io_fallback);
+DECLARE_PROMETHEUS_COUNTER(internal_core_take_pin_reload);
+DECLARE_PROMETHEUS_COUNTER_FAMILY(
+    internal_core_take_bulk_fallback_total_family);
+
 // mmap metrics
 DECLARE_PROMETHEUS_HISTOGRAM_FAMILY(internal_mmap_allocated_space_bytes);
 DECLARE_PROMETHEUS_HISTOGRAM(internal_mmap_allocated_space_bytes_anon);

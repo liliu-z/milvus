@@ -828,12 +828,17 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::vector<std::string>* dynamic_field_names = nullptr,
         const std::string* text_lob_path = nullptr);
 
-    // Calls reader_->take() with timing. Returns the table on success,
-    // or nullptr on failure (logs a warning). Checks op_ctx for cancellation
-    // before invoking reader_->take(), which can do remote reads.
+    // Returns only complete local columns, in projection order. Missing
+    // columns are fetched together from the same snapshot by ExecuteTake.
+    std::shared_ptr<arrow::Table>
+    TakeFromMmap(const PublishedSegmentState& snapshot,
+                 const std::vector<int64_t>& unique_offsets,
+                 const std::vector<std::string>& needed_columns,
+                 milvus::OpContext* op_ctx) const;
+
     std::shared_ptr<arrow::Table>
     ExecuteTake(const std::shared_ptr<const PublishedSegmentState>& snapshot,
-                const std::vector<int64_t>& unique_offsets,
+                const TakeContext& ctx,
                 const std::shared_ptr<std::vector<std::string>>& needed_columns,
                 const char* caller_tag,
                 double& elapsed_ms,
