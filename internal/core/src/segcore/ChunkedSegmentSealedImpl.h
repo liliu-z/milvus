@@ -809,6 +809,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         milvus::OpContext* op_ctx = nullptr) const;
 
     // Shared helpers for TryTakeForRetrieve / TryTakeForSearch
+    bool
+    CanReadOutputFromIndex(const PublishedSegmentState& state,
+                           const FieldMeta& field) const;
+
     struct TakeContext {
         std::vector<int64_t> unique_offsets;
         std::vector<int64_t> result_mapping;  // orig_pos → unique index

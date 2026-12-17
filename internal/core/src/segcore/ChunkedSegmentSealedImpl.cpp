@@ -9702,6 +9702,34 @@ ChunkedSegmentSealedImpl::FillTargetEntry(const query::Plan* plan,
 
 // ---- Shared helpers for TryTakeForRetrieve / TryTakeForSearch ----
 
+bool
+ChunkedSegmentSealedImpl::CanReadOutputFromIndex(
+    const PublishedSegmentState& state, const FieldMeta& field) const {
+    if (!state.runtime || state.schema->is_external_collection()) {
+        return false;
+    }
+    const auto id = field.get_id();
+    const auto type = field.get_data_type();
+    if (state.schema->get_primary_field_id() == id) {
+        const auto& pk = state.runtime->pk_index_slot;
+        return type == DataType::INT64 && pk && pk->IsCached(0);
+    }
+
+    // Match the scalar reverse lookup in bulk_subscript_from_state. Do not
+    // pin a cold index just to decide which columns to project from storage.
+    if (!(IsNumericDataType(type) || type == DataType::VARCHAR ||
+          type == DataType::TIMESTAMPTZ) ||
+        !IndexHasRawDataFromState(state, id) ||
+        (SegcoreConfig::default_config()
+             .get_prefer_field_data_when_index_has_raw_data() &&
+         HasFieldDataFromState(state, id))) {
+        return false;
+    }
+    const auto& indexes = state.runtime->scalar_indexings;
+    auto it = indexes.find(id);
+    return it != indexes.end() && it->second && it->second->IsCached(0);
+}
+
 static void
 LogTakeFallback(const char* caller_tag,
                 int64_t segment_id,
@@ -10407,6 +10435,9 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
             !schema_snapshot->IsExternalManifestStoredField(field_id)) {
             continue;
         }
+        if (CanReadOutputFromIndex(*snapshot, field_meta)) {
+            continue;
+        }
         has_vector_output =
             has_vector_output || IsVectorDataType(field_meta.get_data_type());
         auto column_name =
@@ -10514,6 +10545,41 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
         combined_columns.emplace(column_name, combined_arrays[fi]);
     }
 
+    auto append_field = [&](const FieldMeta& field,
+                            std::unique_ptr<DataArray> data_array) {
+        auto field_id = field.get_id();
+        data_array->set_field_id(field_id.get());
+
+        if (fill_ids && is_pk_field(field_id)) {
+            switch (field.get_data_type()) {
+                case DataType::INT64: {
+                    auto int_ids = ids->mutable_int_id();
+                    auto& src_data = data_array->scalars().long_data();
+                    int_ids->mutable_data()->Add(src_data.data().begin(),
+                                                 src_data.data().end());
+                    break;
+                }
+                case DataType::VARCHAR: {
+                    auto str_ids = ids->mutable_str_id();
+                    auto& src_data = data_array->scalars().string_data();
+                    for (auto i = 0; i < src_data.data_size(); ++i) {
+                        *(str_ids->mutable_data()->Add()) = src_data.data(i);
+                    }
+                    break;
+                }
+                default: {
+                    ThrowInfo(DataTypeInvalid,
+                              fmt::format("unsupported datatype {}",
+                                          field.get_data_type()));
+                }
+            }
+        }
+
+        if (!ignore_non_pk) {
+            fields_data->AddAllocated(data_array.release());
+        }
+    };
+
     // Emit fields in plan->field_ids_ order so the positional index
     // matches outputFieldsID in the Proxy's afterReduce.
     for (auto field_id : plan->field_ids_) {
@@ -10567,6 +10633,12 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
         // Convert from take() result
         auto it = ext_field_idx.find(field_id.get());
         if (it == ext_field_idx.end()) {
+            // Virtual fields were handled above. Reuse the projection decision
+            // even if the cache changed during take(), and preserve duplicate
+            // offsets and the original plan order.
+            append_field(field_meta,
+                         bulk_subscript_from_state(
+                             snapshot, op_ctx, field_id, offsets, size));
             continue;
         }
         size_t fi = it->second;
@@ -10622,36 +10694,7 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
             results->clear_ids();
             return false;
         }
-        data_array->set_field_id(field_id.get());
-
-        if (fill_ids && is_pk_field(field_id)) {
-            switch (field_meta.get_data_type()) {
-                case DataType::INT64: {
-                    auto int_ids = ids->mutable_int_id();
-                    auto& src_data = data_array->scalars().long_data();
-                    int_ids->mutable_data()->Add(src_data.data().begin(),
-                                                 src_data.data().end());
-                    break;
-                }
-                case DataType::VARCHAR: {
-                    auto str_ids = ids->mutable_str_id();
-                    auto& src_data = data_array->scalars().string_data();
-                    for (auto i = 0; i < src_data.data_size(); ++i) {
-                        *(str_ids->mutable_data()->Add()) = src_data.data(i);
-                    }
-                    break;
-                }
-                default: {
-                    ThrowInfo(DataTypeInvalid,
-                              fmt::format("unsupported datatype {}",
-                                          field_meta.get_data_type()));
-                }
-            }
-        }
-
-        if (!ignore_non_pk) {
-            fields_data->AddAllocated(data_array.release());
-        }
+        append_field(field_meta, std::move(data_array));
     }
 
     LOG_DEBUG(
@@ -10696,6 +10739,9 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
         auto& field_meta = schema_snapshot->operator[](field_id);
         if (is_external_collection &&
             !schema_snapshot->IsExternalManifestStoredField(field_id)) {
+            continue;
+        }
+        if (CanReadOutputFromIndex(*snapshot, field_meta)) {
             continue;
         }
         has_vector_output =
