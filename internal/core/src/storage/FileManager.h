@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include <arrow/io/interfaces.h>
 #include <boost/filesystem/path.hpp>
 
 #include "common/Consts.h"
@@ -30,6 +31,7 @@
 #include "index/Meta.h"
 #include "filemanager/FileManager.h"
 #include "log/Log.h"
+#include "milvus-storage/filesystem/async_random_access_file.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/properties.h"
 #include "storage/ChunkManager.h"
@@ -186,6 +188,11 @@ class FileManagerImpl : public milvus::FileManager {
     virtual bool
     AddFileMeta(const FileMeta& file_meta) override = 0;
 
+    void
+    SetTalonReadOptions(uint32_t options) {
+        talon_read_options_ = options;
+    }
+
     /**
      * @brief Open an input stream for loading an index file from remote storage.
      *
@@ -224,6 +231,15 @@ class FileManagerImpl : public milvus::FileManager {
         AssertInfo(remote_file.ok(),
                    "failed to open remote file, reason: {}",
                    remote_file.status().ToString());
+        if (is_index_file && talon_read_options_ != 0) {
+            auto* reader = dynamic_cast<milvus_storage::SmallReadOptions*>(
+                remote_file.ValueOrDie().get());
+            if (reader != nullptr) {
+                reader->SetSmallReadOptions(talon_read_options_);
+                LOG_INFO("Talon index read options applied: {}",
+                         talon_read_options_);
+            }
+        }
         return std::static_pointer_cast<milvus::InputStream>(
             std::make_shared<milvus::storage::RemoteInputStream>(
                 std::move(remote_file.ValueOrDie())));
@@ -365,6 +381,8 @@ class FileManagerImpl : public milvus::FileManager {
     }
 
  protected:
+    uint32_t talon_read_options_ = 0;
+
     // collection meta
     FieldDataMeta field_meta_;
 

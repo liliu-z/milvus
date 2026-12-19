@@ -1072,6 +1072,17 @@ VectorDiskAnnIndex<T>::update_load_json(const Config& config) {
     auto local_index_path_prefix = file_manager_->GetLocalIndexObjectPrefix();
     load_config[DISK_ANN_PREFIX_PATH] = local_index_path_prefix;
     ApplyTakeLoadConfig(GetIndexType(), load_config);
+    constexpr auto options_key = "talon_read_options";
+    if (load_config.contains(options_key)) {
+        const auto& value = load_config.at(options_key);
+        const auto text =
+            value.is_string() ? value.get<std::string>() : value.dump();
+        if (GetIndexType() == knowhere::IndexEnum::INDEX_CARDINAL_TIERED &&
+            text.size() == 1 && text[0] >= '0' && text[0] <= '7') {
+            file_manager_->SetTalonReadOptions(text[0] - '0');
+        }
+        load_config.erase(options_key);
+    }
 
     if (GetIndexType() == knowhere::IndexEnum::INDEX_DISKANN) {
         // set base info
