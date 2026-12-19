@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "common/EasyAssert.h"
+#include "milvus-storage/filesystem/async_random_access_file.h"
 #include "storage/RemoteInputStream.h"
 
 namespace milvus::storage {
@@ -233,6 +234,40 @@ InternalDifferentStatus() {
 arrow::Status
 SeekResetStatus() {
     return arrow::Status::IOError("seek reset failed");
+}
+
+class AsyncReadFile : public FailingRandomAccessFile,
+                      public milvus_storage::NonBlockingReadAtFile {
+ public:
+    using FailingRandomAccessFile::FailingRandomAccessFile;
+
+    arrow::Future<int64_t>
+    ReadAtAsyncInto(int64_t offset, int64_t size, uint8_t* out) override {
+        return arrow::Future<int64_t>::MakeFinished(ReadAt(offset, size, out));
+    }
+};
+
+TEST(RemoteInputStreamTest, AsyncReadSubmitsBeforeWaitAndRetriesFlush) {
+    auto file = std::make_shared<AsyncReadFile>(std::vector<ReadOutcome>{
+        {UnavailableFailedFlushStatus(), 0}, {arrow::Status::OK(), 2}});
+    RemoteInputStream stream{std::shared_ptr<arrow::io::RandomAccessFile>(file)};
+    std::array<uint8_t, 4> dest{};
+    auto read = stream.ReadAtAsync(dest.data(), 14, dest.size());
+    EXPECT_EQ(file->read_calls(), 1);
+    EXPECT_EQ(std::move(read).get(), 2);
+    EXPECT_EQ(file->read_calls(), 2);
+    EXPECT_EQ(stream.ReadAtAsync(dest.data(), 16, dest.size()).get(), 0);
+    EXPECT_EQ(file->read_calls(), 2);
+}
+
+TEST(RemoteInputStreamTest, AsyncPermanentReadFailureIsNotRetried) {
+    auto file = std::make_shared<AsyncReadFile>(
+        std::vector<ReadOutcome>{{InternalDifferentStatus(), 0}});
+    RemoteInputStream stream{std::shared_ptr<arrow::io::RandomAccessFile>(file)};
+    std::array<uint8_t, 4> dest{};
+    EXPECT_THROW(stream.ReadAtAsync(dest.data(), 0, dest.size()).get(),
+                 milvus::SegcoreError);
+    EXPECT_EQ(file->read_calls(), 1);
 }
 
 TEST(RemoteInputStreamTest, RetriesInternalFailedFlushError) {

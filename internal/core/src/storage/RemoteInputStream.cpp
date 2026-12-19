@@ -16,6 +16,7 @@
 #include "arrow/status.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
+#include "milvus-storage/filesystem/async_random_access_file.h"
 
 namespace milvus::storage {
 namespace {
@@ -151,6 +152,62 @@ RemoteInputStream::ReadAt(void* data, size_t offset, size_t size) {
                file_size_,
                status.status().ToString());
     return static_cast<size_t>(status.ValueOrDie());
+}
+
+folly::SemiFuture<size_t>
+RemoteInputStream::ReadAtAsync(void* data, size_t offset, size_t size) {
+    auto* file = dynamic_cast<milvus_storage::NonBlockingReadAtFile*>(
+        remote_file_.get());
+    if (!file) {
+        return milvus::InputStream::ReadAtAsync(data, offset, size);
+    }
+    if (size == 0 || offset >= file_size_) {
+        return folly::makeSemiFuture(size_t{0});
+    }
+    const auto bytes = std::min(size, file_size_ - offset);
+    using Result = arrow::Result<int64_t>;
+    auto completion = std::make_shared<folly::Promise<Result>>();
+    // Set up all consumers before handing a borrowed destination to Arrow.
+    // Keep status conversion and synchronous flush retries off the IO thread.
+    auto future = completion->getSemiFuture().deferValue(
+        [this, offset, data, bytes](Result&& first) -> size_t {
+            if (first.ok()) {
+                return static_cast<size_t>(first.ValueOrDie());
+            }
+            bool initial = true;
+            auto status = ReadWithRetry(
+                "read at offset",
+                bytes,
+                file_size_,
+                offset,
+                [&]() -> Result {
+                    if (std::exchange(initial, false)) {
+                        return std::move(first);
+                    }
+                    return remote_file_->ReadAt(offset, bytes, data);
+                },
+                []() { return arrow::Status::OK(); });
+            AssertInfo(status.ok(),
+                       "Failed to read from remote input stream, operation: "
+                       "read at offset, offset: {}, size: {}, file size: {}, "
+                       "error: {}",
+                       offset,
+                       bytes,
+                       file_size_,
+                       status.status().ToString());
+            return static_cast<size_t>(status.ValueOrDie());
+        });
+    auto read = file->ReadAtAsyncInto(
+        offset, bytes, static_cast<uint8_t*>(data));
+    try {
+        read.AddCallback([completion](const Result& result) {
+            completion->setValue(result);
+        });
+    } catch (...) {
+        read.Wait();
+        throw;
+    }
+    return future;
 }
 
 size_t
