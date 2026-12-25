@@ -1,0 +1,326 @@
+--- a/meta/metadata_etcd.go
++++ b/meta/metadata_etcd.go
+@@ -51,6 +51,9 @@
+ 	// maxTxnOps is the maximum number of operations per etcd transaction.
+ 	// etcd's default --max-txn-ops is 128; we stay well under it to leave headroom.
+ 	maxTxnOps = 120
++
++	// Bound each etcd response when a log has many segments.
++	segmentReadPageSize = 2048
+ )
+ 
+ var _ MetadataProvider = (*metadataProviderEtcd)(nil)
+@@ -1216,36 +1219,46 @@
+ 	segmentKey := e.keyBuilder.BuildSegmentInstanceKey(logName, "")
+ 	ctx1, cancel := e.getContextWithTimeout(ctx)
+ 	defer cancel()
+-	getResp, getErr := e.client.Get(ctx1, segmentKey, clientv3.WithPrefix())
+-	if getErr != nil {
+-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_all_segment_metadata", "error").Inc()
+-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_all_segment_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
+-		logger.Ctx(ctx).Warn("get all segment metadata failed", zap.Error(getErr))
+-		return nil, getErr
+-	}
+-
++	// Keep the original prefix bound and read every page at one revision.
++	// Otherwise concurrent segment creation or cleanup can mix snapshots.
++	end := clientv3.GetPrefixRangeEnd(segmentKey)
++	var revision int64
+ 	segmentMetaMap := make(map[int64]*SegmentMeta)
+-	if len(getResp.Kvs) == 0 {
+-		metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_all_segment_metadata", "success").Inc()
+-		metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_all_segment_metadata", "success").Observe(float64(time.Since(startTime).Milliseconds()))
+-		return segmentMetaMap, nil
+-	}
+-
+ 	segIds := make([]int64, 0)
+-	for _, kv := range getResp.Kvs {
+-		metadata := &proto.SegmentMetadata{}
+-		if err := pb.Unmarshal(kv.Value, metadata); err != nil {
++	for {
++		getResp, getErr := e.client.Get(ctx1, segmentKey,
++			clientv3.WithRange(end), clientv3.WithLimit(segmentReadPageSize), clientv3.WithRev(revision))
++		if getErr != nil {
+ 			metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_all_segment_metadata", "error").Inc()
+ 			metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_all_segment_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
+-			logger.Ctx(ctx).Warn("unmarshal segment metadata failed", zap.Error(err))
+-			return nil, werr.ErrMetadataDecode.WithCauseErr(err)
++			logger.Ctx(ctx).Warn("get all segment metadata failed", zap.Error(getErr))
++			return nil, getErr
++		}
++
++		for _, kv := range getResp.Kvs {
++			metadata := &proto.SegmentMetadata{}
++			if err := pb.Unmarshal(kv.Value, metadata); err != nil {
++				metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_all_segment_metadata", "error").Inc()
++				metrics.WpEtcdMetaOperationLatency.WithLabelValues(e.logNs, "get_all_segment_metadata", "error").Observe(float64(time.Since(startTime).Milliseconds()))
++				logger.Ctx(ctx).Warn("unmarshal segment metadata failed", zap.Error(err))
++				return nil, werr.ErrMetadataDecode.WithCauseErr(err)
++			}
++			segmentMeta := &SegmentMeta{
++				Metadata: metadata,
++				Revision: kv.ModRevision,
++			}
++			segmentMetaMap[metadata.SegNo] = segmentMeta
++			segIds = append(segIds, metadata.SegNo)
++		}
++
++		if !getResp.More {
++			break
+ 		}
+-		segmentMeta := &SegmentMeta{
+-			Metadata: metadata,
+-			Revision: kv.ModRevision,
++		if revision == 0 {
++			revision = getResp.Header.Revision
+ 		}
+-		segmentMetaMap[metadata.SegNo] = segmentMeta
+-		segIds = append(segIds, metadata.SegNo)
++		// etcd ranges are ordered by key and the start key is inclusive.
++		segmentKey = string(getResp.Kvs[len(getResp.Kvs)-1].Key) + "\x00"
+ 	}
+ 	logger.Ctx(ctx).Debug("GetAllSegmentMetadata", zap.String("logName", logName), zap.Int("segmentCount", len(segmentMetaMap)), zap.Int64s("segmentIds", segIds))
+ 	metrics.WpEtcdMetaOperationsTotal.WithLabelValues(e.logNs, "get_all_segment_metadata", "success").Inc()
+--- a/meta/metadata_etcd_test.go
++++ b/meta/metadata_etcd_test.go
+@@ -26,6 +26,7 @@
+ 
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
++	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+ 	clientv3 "go.etcd.io/etcd/client/v3"
+ 	"go.etcd.io/etcd/client/v3/concurrency"
+ 	"google.golang.org/grpc/metadata"
+@@ -84,6 +85,7 @@
+ 	err := etcd.InitEtcdServer(true, "", tmpDir, tmpDir+"/etcd.log", "info")
+ 	require.NoError(t, err)
+ 	defer etcd.StopEtcdServer()
++	t.Run("segment paging", testSegmentPaging)
+ 	t.Run("test init if necessary", testInitIfNecessary)
+ 	t.Run("test configured metadata prefix", testConfiguredMetadataPrefix)
+ 	t.Run("test configured prefix under legacy root", testConfiguredPrefixUnderLegacyRoot)
+@@ -3075,3 +3077,101 @@
+ 	require.Len(t, got, 1, "List(1) must return only log 1's cleanup records")
+ 	assert.Equal(t, int64(1), got[0].LogId)
+ }
++
++type segmentPageProbe struct {
++	clientv3.KV
++	after   func()
++	lengths []int
++}
++
++func (p *segmentPageProbe) Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
++	r, err := p.KV.Get(ctx, key, opts...)
++	if err == nil {
++		p.lengths = append(p.lengths, len(r.Kvs))
++		if len(p.lengths) == 1 && p.after != nil {
++			p.after()
++		}
++	}
++	return r, err
++}
++
++func testSegmentPaging(t *testing.T) {
++	ctx := context.Background()
++	cli, err := etcd.GetEtcdClient(true, false, nil, "", "", "", "")
++	require.NoError(t, err)
++	defer cli.Close()
++	provider := NewMetadataProvider(ctx, cli, testMetaCfg(t)).(*metadataProviderEtcd)
++	const logName = "segment_paging"
++	prefix := provider.keyBuilder.BuildSegmentInstanceKey(logName, "")
++	key := func(i int) string { return fmt.Sprintf("%s%06d", prefix, i) }
++	val := func(i int) string {
++		b, err := pb.Marshal(&proto.SegmentMetadata{SegNo: int64(i)})
++		require.NoError(t, err)
++		return string(b)
++	}
++	n := 2*segmentReadPageSize + 1
++	for lo := 0; lo < n; lo += 100 {
++		var ops []clientv3.Op
++		for i := lo; i < lo+100 && i < n; i++ {
++			ops = append(ops, clientv3.OpPut(key(i), val(i)))
++		}
++		_, err := cli.Txn(ctx).Then(ops...).Commit()
++		require.NoError(t, err)
++	}
++	_, err = cli.Put(ctx, provider.keyBuilder.BuildSegmentInstanceKey(logName+"2", "000000"), val(n+9))
++	require.NoError(t, err)
++	original := cli.KV
++	before, err := cli.Get(ctx, key(n-1))
++	require.NoError(t, err)
++	p := &segmentPageProbe{KV: original}
++	p.after = func() {
++		_, err := original.Txn(ctx).Then(clientv3.OpDelete(key(n-2)), clientv3.OpPut(key(n-1), val(n+2)), clientv3.OpPut(key(n), val(n))).Commit()
++		require.NoError(t, err)
++	}
++	cli.KV = p
++	got, err := provider.GetAllSegmentMetadata(ctx, logName)
++	require.NoError(t, err)
++	require.Equal(t, []int{segmentReadPageSize, segmentReadPageSize, 1}, p.lengths)
++	require.Len(t, got, n)
++	for i := 0; i < n; i++ {
++		require.Contains(t, got, int64(i))
++	}
++	require.Equal(t, before.Kvs[0].ModRevision, got[int64(n-1)].Revision)
++	p.after = nil
++	p.lengths = nil
++	_, err = original.Put(ctx, key(n), "\xff")
++	require.NoError(t, err)
++	failed, err := provider.GetAllSegmentMetadata(ctx, logName)
++	require.Error(t, err)
++	require.Nil(t, failed)
++	_, err = original.Delete(ctx, key(n))
++	require.NoError(t, err)
++	_, err = original.Put(ctx, key(n-2), val(n-2))
++	require.NoError(t, err)
++	_, err = original.Delete(ctx, key(n-1))
++	require.NoError(t, err)
++	p.lengths = nil
++	exact, err := provider.GetAllSegmentMetadata(ctx, logName)
++	require.NoError(t, err)
++	require.Len(t, exact, n-1)
++	require.Equal(t, []int{segmentReadPageSize, segmentReadPageSize}, p.lengths)
++	p.lengths = nil
++	p.after = func() {
++		r, err := original.Put(ctx, key(0), val(0))
++		require.NoError(t, err)
++		_, err = original.Compact(ctx, r.Header.Revision)
++		require.NoError(t, err)
++	}
++	partial, err := provider.GetAllSegmentMetadata(ctx, logName)
++	require.ErrorIs(t, err, rpctypes.ErrCompacted)
++	require.Nil(t, partial)
++	p.after = nil
++	empty, err := provider.GetAllSegmentMetadata(ctx, logName+"-empty")
++	require.NoError(t, err)
++	require.Empty(t, empty)
++	canceled, cancel := context.WithCancel(ctx)
++	cancel()
++	partial, err = provider.GetAllSegmentMetadata(canceled, logName)
++	require.Error(t, err)
++	require.Nil(t, partial)
++}
+--- a/woodpecker/log/log_reader.go
++++ b/woodpecker/log/log_reader.go
+@@ -418,6 +418,27 @@
+ }
+ 
+ func (l *logBatchReaderImpl) getNextSegHandleAndIDs(ctx context.Context) (segment.SegmentHandle, int64, int64, error) {
++	// A known offset does not require a fresh end-of-log scan. LastSegmentId
++	// only decides whether to try an exact lookup. Never use it to declare
++	// EOF or to skip data: a reader may be behind GC or a different writer.
++	if h, ok := l.logHandle.(*logHandleImpl); ok && l.pendingReadSegmentId >= 0 &&
++		l.pendingReadSegmentId != LatestLogMessageID().SegmentId && l.pendingReadSegmentId <= h.LastSegmentId.Load() {
++		if err := ctx.Err(); err != nil {
++			return nil, -1, -1, err
++		}
++		if l.currentSegmentHandle != nil && l.currentSegmentHandle.GetId(ctx) == l.pendingReadSegmentId && l.isEntryInCurrentSegment(ctx) {
++			return l.currentSegmentHandle, l.pendingReadSegmentId, l.pendingReadEntryId, nil
++		}
++		handle, err := h.GetExistsReadonlySegmentHandle(ctx, l.pendingReadSegmentId)
++		if err == nil && handle != nil {
++			return handle, l.pendingReadSegmentId, l.pendingReadEntryId, nil
++		}
++		if err != nil && !werr.ErrSegmentNotFound.Is(err) {
++			return nil, -1, -1, err
++		}
++		// A missing segment needs the full truncation and GC checks below.
++	}
++
+ 	// Get latest segment ID first
+ 	nextSegmentId, err := l.logHandle.GetNextSegmentId(ctx)
+ 	latestSegmentId := nextSegmentId - 1
+--- a/woodpecker/log/log_reader_test.go
++++ b/woodpecker/log/log_reader_test.go
+@@ -1466,3 +1466,90 @@
+ func (s *fakeReaderTempSession) LogId() int64       { return s.logId }
+ func (s *fakeReaderTempSession) ReaderName() string { return s.readerName }
+ func (s *fakeReaderTempSession) IsActive() bool     { return true }
++
++// A reader can catch up from a concrete offset even when listing the entire
++// log's metadata would time out. Only the requested segment may be opened.
++func TestReaderReplayDoesNotListSegments(t *testing.T) {
++	ctx := context.Background()
++	for _, state := range []proto.SegmentState{proto.SegmentState_Active, proto.SegmentState_Completed, proto.SegmentState_Truncated} {
++		t.Run(state.String(), func(t *testing.T) {
++			h, md := createMockLogHandle(t)
++			h.LastSegmentId.Store(500)
++			const requested int64 = 42
++			md.EXPECT().GetAllSegmentMetadata(mock.Anything, h.Name).Return(nil, context.DeadlineExceeded).Maybe()
++			seg := mocks_segment_handle.NewSegmentHandle(t)
++			seg.EXPECT().GetMetadata(mock.Anything).Return(&meta.SegmentMeta{Metadata: &proto.SegmentMetadata{SegNo: requested, State: state, LastEntryId: 31}}).Maybe()
++			seg.EXPECT().GetId(mock.Anything).Return(requested).Maybe()
++			h.SegmentHandles[requested] = seg
++			r := &logBatchReaderImpl{logHandle: h, pendingReadSegmentId: requested, pendingReadEntryId: 19}
++			for j := 0; j < 2; j++ {
++				got, id, entry, err := r.getNextSegHandleAndIDs(ctx)
++				require.NoError(t, err)
++				require.Same(t, seg, got)
++				require.Equal(t, requested, id)
++				require.Equal(t, int64(19), entry)
++				r.currentSegmentHandle = seg
++			}
++			md.AssertNotCalled(t, "GetAllSegmentMetadata", mock.Anything, h.Name)
++		})
++	}
++}
++func TestReaderReplayRefreshBoundary(t *testing.T) {
++	ctx := context.Background()
++	for _, pending := range []int64{9, 11, LatestLogMessageID().SegmentId} {
++		h, md := createMockLogHandle(t)
++		h.LastSegmentId.Store(10)
++		if pending == 9 {
++			md.EXPECT().GetSegmentMetadata(mock.Anything, h.Name, pending).Return(nil, werr.ErrSegmentNotFound).Maybe()
++		}
++		md.EXPECT().GetAllSegmentMetadata(mock.Anything, h.Name).Return(nil, context.DeadlineExceeded).Once()
++		r := &logBatchReaderImpl{logHandle: h, pendingReadSegmentId: pending, pendingReadEntryId: 7}
++		got, _, _, err := r.getNextSegHandleAndIDs(ctx)
++		require.Nil(t, got)
++		require.ErrorIs(t, err, context.DeadlineExceeded)
++		require.Equal(t, pending, r.pendingReadSegmentId)
++		require.Equal(t, int64(7), r.pendingReadEntryId)
++	}
++}
++
++func TestReaderReplayExactLookup(t *testing.T) {
++	ctx := context.Background()
++	h, md := createMockLogHandle(t)
++	h.LastSegmentId.Store(500)
++	r := &logBatchReaderImpl{logHandle: h}
++	for id := int64(1); id <= 500; id++ {
++		r.pendingReadSegmentId, r.pendingReadEntryId = id, 7
++		md.EXPECT().GetSegmentMetadata(mock.Anything, h.Name, id).Return(&meta.SegmentMeta{Metadata: &proto.SegmentMetadata{SegNo: id, State: proto.SegmentState_Completed, LastEntryId: 11}}, nil).Once()
++		got, s, e, err := r.getNextSegHandleAndIDs(ctx)
++		require.NoError(t, err)
++		require.Equal(t, id, s)
++		require.Equal(t, id, got.GetId(ctx))
++		require.Equal(t, int64(7), e)
++		r.currentSegmentHandle = got
++	}
++	md.AssertNotCalled(t, "GetAllSegmentMetadata", mock.Anything, h.Name)
++}
++func TestReaderReplayFailureAndGC(t *testing.T) {
++	ctx := context.Background()
++	h, md := createMockLogHandle(t)
++	h.LastSegmentId.Store(11)
++	r := &logBatchReaderImpl{logHandle: h, pendingReadSegmentId: 9, pendingReadEntryId: 7}
++	canceled, cancel := context.WithCancel(ctx)
++	cancel()
++	_, _, _, err := r.getNextSegHandleAndIDs(canceled)
++	require.ErrorIs(t, err, context.Canceled)
++	md.EXPECT().GetSegmentMetadata(mock.Anything, h.Name, int64(9)).Return(nil, context.DeadlineExceeded).Once()
++	_, _, _, err = r.getNextSegHandleAndIDs(ctx)
++	require.ErrorIs(t, err, context.DeadlineExceeded)
++	require.Equal(t, int64(9), r.pendingReadSegmentId)
++	md.EXPECT().GetSegmentMetadata(mock.Anything, h.Name, int64(9)).Return(nil, werr.ErrSegmentNotFound).Twice()
++	item := &meta.SegmentMeta{Metadata: &proto.SegmentMetadata{SegNo: 10, State: proto.SegmentState_Completed, LastEntryId: 13}}
++	md.EXPECT().GetAllSegmentMetadata(mock.Anything, h.Name).Return(map[int64]*meta.SegmentMeta{10: item}, nil).Once()
++	md.EXPECT().GetLogMeta(mock.Anything, h.Name).Return(&meta.LogMeta{Metadata: &proto.LogMeta{TruncatedSegmentId: 9, TruncatedEntryId: 12}}, nil).Once()
++	md.EXPECT().GetSegmentMetadata(mock.Anything, h.Name, int64(10)).Return(item, nil).Once()
++	got, s, e, err := r.getNextSegHandleAndIDs(ctx)
++	require.NoError(t, err)
++	require.Equal(t, int64(10), got.GetId(ctx))
++	require.Equal(t, int64(10), s)
++	require.Zero(t, e)
++}
