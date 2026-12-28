@@ -372,7 +372,15 @@ VectorDiskAnnIndex<T>::Load(milvus::tracer::TraceContext ctx,
                       "failed to Deserialize index, {}",
                       KnowhereStatusString(stat));
         span_load_engine->End();
-        SetDim(index_.Dim());
+        const auto loaded_dim = index_.Dim();
+        // A failed metadata read returns -1. Do not publish this index.
+        if (loaded_dim < 0 &&
+            GetIndexType() ==
+                knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX_TIERED) {
+            ThrowInfo(ErrorCode::KnowhereError,
+                      "failed to read tiered sparse index dimension");
+        }
+        SetDim(loaded_dim);
     } else {
         auto dim = GetValueFromConfig<int64_t>(load_config, DIM_KEY);
         if (dim.has_value()) {
