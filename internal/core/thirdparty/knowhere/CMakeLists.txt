@@ -14,7 +14,7 @@
 # Update KNOWHERE_VERSION for the first occurrence
 milvus_add_pkg_config("knowhere")
 set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY INCLUDE_DIRECTORIES "")
-set( KNOWHERE_VERSION 55635712bbc2fa043fad01f992f598c429a45b07 )
+set( KNOWHERE_VERSION fd026baa7c1b655203f53bfc7a4e278bdad64f57 )
 set( GIT_REPOSITORY "https://github.com/liliu-z/knowhere.git")
 
 message(STATUS "Knowhere repo: ${GIT_REPOSITORY}")
