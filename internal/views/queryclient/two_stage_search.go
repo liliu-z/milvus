@@ -45,7 +45,7 @@ func effectiveSealedSegmentNum(hook optimizers.QueryHook, info *viewpb.SearchOpt
 
 // Each attempt owns its filter results. Streams keep the expanded requests so
 // each child retains its own recall and TopK flags, which the parent aggregates.
-func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID, channelNum int32, stage *searchOptimization, streams []*internalpb.SearchRequest) error {
+func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID, stage *searchOptimization, streams []*internalpb.SearchRequest) error {
 	plan := response.GetPlan()
 	req := plan.GetLegacySearchRequest()
 	if req == nil {
@@ -55,7 +55,7 @@ func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, re
 	*stage = searchOptimization{}
 	if !req.GetIsAdvanced() {
 		stage.stages = make([]twoStageSearch, 1)
-		optimized, err := s.optimizeSearch(ctx, plan, shardID, channelNum, req, info.GetSearchOptimization(), -1, &stage.stages[0])
+		optimized, err := s.optimizeSearch(ctx, plan, shardID, req, info.GetSearchOptimization(), -1, &stage.stages[0])
 		if err != nil {
 			return err
 		}
@@ -90,7 +90,7 @@ func (s *shardViewQueryClient) prepareSearchOptimization(ctx context.Context, re
 			if len(infos) != 0 {
 				subInfo = infos[i]
 			}
-			optimized, err := s.optimizeSearch(groupCtx, plan, shardID, channelNum, sub, subInfo, i, &stage.stages[i])
+			optimized, err := s.optimizeSearch(groupCtx, plan, shardID, sub, subInfo, i, &stage.stages[i])
 			if err == nil {
 				requests[i] = optimized
 			}
@@ -133,7 +133,7 @@ func supportsFilterOnly(serializedPlan []byte) bool {
 	return proto.Unmarshal(serializedPlan, &plan) == nil && plan.GetVectorAnns().GetPredicates().GetElementFilterExpr() == nil
 }
 
-func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.QueryPlan, shardID qviews.ShardID, channelNum int32, req *internalpb.SearchRequest, info *viewpb.SearchOptimizationInfo, subIndex int, stage *twoStageSearch) (*internalpb.SearchRequest, error) {
+func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.QueryPlan, shardID qviews.ShardID, req *internalpb.SearchRequest, info *viewpb.SearchOptimizationInfo, subIndex int, stage *twoStageSearch) (*internalpb.SearchRequest, error) {
 	if len(plan.GetWorkNodes()) == 0 || req.GetSerializedExprPlan() == nil {
 		return req, nil
 	}
@@ -170,8 +170,12 @@ func (s *shardViewQueryClient) optimizeSearch(ctx context.Context, plan *viewpb.
 		}
 	}
 	// Tuning replaces the serialized plan and flags. The vector payload stays read-only.
+	//
+	// Each shard is tuned on its own. The hook divides topk by segments times
+	// channels to get the budget of a segment, so counting the other shards
+	// would shrink it with the shard number and lose recall at a large topk.
 	optimized, err := optimizers.OptimizeSearchParams(ctx, &querypb.SearchRequest{
-		Req: candidate, TotalChannelNum: max(1, channelNum),
+		Req: candidate, TotalChannelNum: 1,
 	}, s.queryHook, effective, stage.options != nil, func(int64) int64 { return info.GetVectorDim() }, info.GetIndexType())
 	if err != nil {
 		return nil, err

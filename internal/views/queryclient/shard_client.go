@@ -168,15 +168,14 @@ func newShardViewQueryClient(
 
 // ShardSearchRequest contains the parameters for a shard-level search execution.
 type ShardSearchRequest struct {
-	TotalChannelNum int32
-	VChannel        string
-	Req             *internalpb.SearchRequest
-	MVCC            *viewpb.QueryPlanMVCC
-	BarrierMVCC     uint64
-	Reducer         reducer.SearchResultReducer
-	retryErrors     []error
-	setupCtx        context.Context          // Cancels initial shard setup if another vchannel fails.
-	registerCancel  func(context.CancelFunc) // Registers worker cancellation during initial setup only.
+	VChannel       string
+	Req            *internalpb.SearchRequest
+	MVCC           *viewpb.QueryPlanMVCC
+	BarrierMVCC    uint64
+	Reducer        reducer.SearchResultReducer
+	retryErrors    []error
+	setupCtx       context.Context          // Cancels initial shard setup if another vchannel fails.
+	registerCancel func(context.CancelFunc) // Registers worker cancellation during initial setup only.
 }
 
 // ShardQueryRequest contains the parameters for a shard-level query (retrieve) execution.
@@ -222,7 +221,6 @@ func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest, adaptive bo
 			}
 		},
 	}
-	channelCount := req.TotalChannelNum
 	newBranch := func(add func(qviews.ShardID, *viewpb.SearchOnViewResponse) error) *shardBranchAttempt {
 		var buffer *branchResponses
 		if add == nil {
@@ -245,7 +243,7 @@ func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest, adaptive bo
 		var stage searchOptimization
 		return &shardBranchAttempt{
 			beforeDispatch: func(ctx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID) error {
-				return s.prepareSearchOptimization(ctx, response, shardID, channelCount, &stage, nil)
+				return s.prepareSearchOptimization(ctx, response, shardID, &stage, nil)
 			},
 			dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
 				resp, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
@@ -356,7 +354,7 @@ func (s *shardViewQueryClient) SearchStreams(
 				return nil
 			},
 			beforeDispatch: func(planCtx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID) error {
-				if err := s.prepareSearchOptimization(planCtx, response, shardID, req.TotalChannelNum, &stage, plannedRequests); err != nil {
+				if err := s.prepareSearchOptimization(planCtx, response, shardID, &stage, plannedRequests); err != nil {
 					return err
 				}
 				// Streams outlive plan setup but stay on the WAL replica that supplied this plan.
