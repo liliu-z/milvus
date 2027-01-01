@@ -2,6 +2,7 @@ package qnview
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -99,7 +100,14 @@ func (m *SegmentResourceManager) AcquireSealedSegmentHandles(ctx context.Context
 				m.mu.Lock()
 				read.base.operationRefs--
 				v.operationRefs--
-				r.wakeLocked()
+				// Only a base waiting for its last operation needs a reconcile.
+				// While a cached read uses the base, this release retires nothing,
+				// and dropping that read later reconciles on its own.
+				if read.base.operationRefs == 0 && !slices.ContainsFunc(r.reads, func(cached *preparedSegmentRead) bool {
+					return cached.base == read.base
+				}) {
+					r.wakeLocked()
+				}
 				m.mu.Unlock()
 				// These are the exact objects acquired above, even after the View
 				// has disappeared or the same logical Segment has been recreated.

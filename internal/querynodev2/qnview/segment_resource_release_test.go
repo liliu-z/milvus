@@ -2,6 +2,7 @@ package qnview
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -184,6 +185,65 @@ func TestSegmentResourceLastBindingWaitsForDetachedQuery(t *testing.T) {
 		require.NotSame(t, old, f.manager.resources[1000])
 		f.manager.mu.Unlock()
 		require.EqualValues(t, 2, f.loads.Load())
+		require.EqualValues(t, 1, f.releases.Load())
+		f.drop(t, next)
+		require.EqualValues(t, 2, f.releases.Load())
+	})
+}
+
+func TestSegmentResourceQueryReleaseReconcilesOnlyToRetireABase(t *testing.T) {
+	mockey.PatchConvey("queries end far more often than bases retire", t, func() {
+		f := setupResourceTest(t, nil)
+		f.getMock.To(func(_ *resourceTestMetadata, _ context.Context, collectionID, segmentID int64) (SegmentLoadInfoSnapshot, error) {
+			snapshot := resourceSnapshot(collectionID, segmentID, f.manifest.Load())
+			if f.manifest.Load() == 2 {
+				snapshot.LoadInfo.TransformStartAfterTimetick = 40 // Older than the first base covers.
+			}
+			return snapshot, nil
+		})
+		var submits atomic.Int32
+		var submit func(*segmentResource)
+		mockey.Mock((*segmentResource).submitLocked).To(func(r *segmentResource) {
+			submits.Add(1)
+			submit(r)
+		}).Origin(&submit).Build()
+		awaitIdle := func(bases, reads int) {
+			t.Helper()
+			require.Eventually(t, func() bool {
+				f.manager.mu.Lock()
+				defer f.manager.mu.Unlock()
+				r := f.manager.resources[1000]
+				return !r.scheduled && !r.dirty && r.preparing == nil && len(r.bases) == bases && len(r.reads) == reads
+			}, 5*time.Second, time.Millisecond)
+		}
+		pin := func(req AcquireSegments) SealedSegmentHandle {
+			t.Helper()
+			handles, err := f.manager.AcquireSealedSegmentHandles(t.Context(), req.Key, req.View, 0)
+			require.NoError(t, err)
+			return handles[0]
+		}
+
+		old := f.acquire(1, 1, 1)
+		f.await(t, 1)
+		awaitIdle(1, 1)
+		before := submits.Load()
+		pin(old).Release()
+		require.Equal(t, before, submits.Load(), "a base in use has nothing to retire")
+
+		first, last := pin(old), pin(old)
+		f.manifest.Store(2)
+		next := f.request(2, 1, 1)
+		next.Meta.TransformStartAfterTimetick = 40
+		next.View.Partitions[0].SegmentManifestVersions[0] = 2
+		f.manager.Acquire(next)
+		f.await(t, 1)
+		dropped := f.beginDrop(old)
+		awaitIdle(2, 1)
+		first.Release()
+		require.Zero(t, f.releases.Load(), "another query still reads the replaced base")
+		last.Release()
+		awaitShutdown(t, dropped)
+		awaitIdle(1, 1)
 		require.EqualValues(t, 1, f.releases.Load())
 		f.drop(t, next)
 		require.EqualValues(t, 2, f.releases.Load())
