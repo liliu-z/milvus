@@ -89,6 +89,9 @@ func TestIndexHintNames(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, names)
 		assert.False(t, strict)
+
+		params := []*commonpb.KeyValuePair{kv(LimitKey, "10")}
+		assert.Zero(t, testing.AllocsPerRun(100, func() { _, _ = parseIndexHintParams(params) }), "most searches carry no hint and must not pay for an error")
 	})
 
 	t.Run("empty JSON array", func(t *testing.T) {

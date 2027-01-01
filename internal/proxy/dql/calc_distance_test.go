@@ -48,9 +48,11 @@ func kv(key, value string) *commonpb.KeyValuePair {
 
 func TestParseCalcDistance(t *testing.T) {
 	t.Run("absent key", func(t *testing.T) {
-		spec, err := parseCalcDistance([]*commonpb.KeyValuePair{kv(LimitKey, "10")})
+		params := []*commonpb.KeyValuePair{kv(LimitKey, "10")}
+		spec, err := parseCalcDistance(params)
 		require.NoError(t, err)
 		assert.Nil(t, spec)
+		assert.Zero(t, testing.AllocsPerRun(100, func() { _, _ = parseCalcDistance(params) }), "most queries do not ask for a distance and must not pay for an error")
 	})
 
 	t.Run("invalid json", func(t *testing.T) {
