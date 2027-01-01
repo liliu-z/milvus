@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/reducer"
@@ -251,7 +252,7 @@ func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest, adaptive bo
 				resp, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
 					ExecutionOptions:    stage.options,
 					SubExecutionOptions: stage.subOptions,
-					LegacyReq:           legacySearchRequestForNode(plan, node),
+					LegacyReq:           searchRequestForNode(ctx, plan.GetLegacySearchRequest(), plan, node),
 					SegmentSelection:    qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
 					SubSelections:       qviews.WorkNodeSelection(plan, node).GetSubSelections(),
 					ShardId:             shardID.IntoProto(),
@@ -385,10 +386,8 @@ func (s *shardViewQueryClient) SearchStreams(
 						segmentSelection = selection.GetSubSelections()[index]
 					}
 					subStage := &stage.stages[index]
-					workerRequest := proto.Clone(plannedRequest).(*internalpb.SearchRequest)
-					workerRequest.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
 					stream, err := s.queryServiceClient.SearchOnViewStream(workerContexts[index], node, &viewpb.SearchOnViewRequest{
-						LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
+						LegacyReq: searchRequestForNode(ctx, plannedRequest, plan, node), SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
 						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: subStage.options,
 					})
 					if err != nil {
@@ -1247,8 +1246,16 @@ func (s *shardViewQueryClient) fanOutToWorkNodes(
 	return g.Wait()
 }
 
-func legacySearchRequestForNode(plan *viewpb.QueryPlan, node qviews.WorkNode) *internalpb.SearchRequest {
-	req := proto.Clone(plan.GetLegacySearchRequest()).(*internalpb.SearchRequest)
+// searchRequestForNode copies req with the MVCC that node reads. Workers share
+// the read-only payload, whose query vectors can be large. A mirrored worker
+// must not mutate payloads borrowed by the other branch or by a subsequent ANN
+// round, so it gets its own.
+func searchRequestForNode(ctx context.Context, req *internalpb.SearchRequest, plan *viewpb.QueryPlan, node qviews.WorkNode) *internalpb.SearchRequest {
+	if ctx.Value(mirrorRaceKey{}) != nil {
+		req = proto.CloneOf(req)
+	} else {
+		req = shallowcopy.Message(req)
+	}
 	req.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
 	return req
 }
