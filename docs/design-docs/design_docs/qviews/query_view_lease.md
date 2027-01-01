@@ -64,9 +64,12 @@ holding a call reference can finish deriving handles. The timed lease and
 reference count are both required to be exhausted before normal Down.
 
 Phase 2's internal lease acquisition copies only metadata, without snapshotting
-the QN/SN topology. Phase 1 and the public snapshot acquisition APIs still return
-an owned full view. Both paths share the same state checks, reference accounting,
-renewal and release logic; omitting the unused topology changes no lease behavior.
+the QN/SN topology. Phase 1 (`AcquireUpViewForPlanning` and its wrappers) reads the
+published Up snapshot in place: publication builds that snapshot as its own copy
+and only replaces it afterwards, so a plan must treat it as read-only and may keep
+reading it after the View retires. `AcquireUpView` still returns an owned full view.
+All paths share the same state checks, reference accounting, renewal and release
+logic; what a lease copies changes no lease behavior.
 
 ## Reference ownership and completion
 

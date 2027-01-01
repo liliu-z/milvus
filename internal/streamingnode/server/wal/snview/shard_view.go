@@ -54,7 +54,7 @@ type snViewEntry struct {
 	handoff       *linearHandoff
 	recovered     bool                     // Reconstructed from a persisted Up, even if recovery fails.
 	leaseDisabled bool                     // Explicit Down control permanently closes this View's lease.
-	servingView   *viewpb.QueryViewOfShard // Published Up snapshot shared by lease admission and replica discovery.
+	servingView   *viewpb.QueryViewOfShard // Published Up snapshot, immutable: shared by lease admission, replica discovery and running plans.
 	preparing     bool
 	handler.ApplyView
 	sm             *snQueryViewStateMachine
@@ -641,9 +641,9 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 			opts.BypassHandoff = true
 		}
 		primaryVersion, primary, mirrorVersion, mirror := s.selectHandoffLocked(selectedVersion, selected, opts)
-		lease := s.newQueryViewLeaseLocked(primaryVersion, primary, snapshotLease)
+		lease := s.newQueryViewLeaseLocked(primaryVersion, primary, planningLease)
 		if mirror != nil {
-			shadow := s.newQueryViewLeaseLocked(mirrorVersion, mirror, snapshotLease)
+			shadow := s.newQueryViewLeaseLocked(mirrorVersion, mirror, planningLease)
 			lease.Mirror = shadow
 			release := lease.Release
 			lease.Release = func() {

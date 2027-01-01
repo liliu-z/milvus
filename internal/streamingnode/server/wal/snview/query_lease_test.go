@@ -7,6 +7,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
@@ -61,6 +62,26 @@ func TestExecutionLeaseDoesNotSnapshotTopology(t *testing.T) {
 	require.Equal(t, viewpb.QueryViewState_QueryViewStateUp, full.View.GetMeta().GetState())
 	full.Meta.Vchannel = "separate-meta"
 	require.Equal(t, shard.shardID.VChannel, full.View.GetMeta().GetVchannel())
+}
+
+func TestPlanningLeaseSharesPublishedView(t *testing.T) {
+	h, shard, entry, _, _ := leasedUpView(t, time.Minute)
+	first, err := h.AcquireLatestUpView(t.Context(), shard.shardID)
+	require.NoError(t, err)
+	defer first.Release()
+	second, err := h.AcquireLatestUpView(t.Context(), shard.shardID)
+	require.NoError(t, err)
+	defer second.Release()
+	require.Same(t, entry.servingView, first.View)
+	require.Same(t, entry.servingView, second.View)
+	require.Same(t, entry.servingView.Meta, first.Meta)
+	require.NotSame(t, entry.sm.meta, first.Meta, "later state transitions must not reach running plans")
+
+	owned, err := h.AcquireUpView(t.Context(), shard.shardID, first.Version)
+	require.NoError(t, err)
+	defer owned.Release()
+	require.NotSame(t, entry.servingView, owned.View)
+	require.True(t, proto.Equal(entry.servingView, owned.View))
 }
 
 func TestServingLeaseRenewalAndDownCallbackReplacement(t *testing.T) {
