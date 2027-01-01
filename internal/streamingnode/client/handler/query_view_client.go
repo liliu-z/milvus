@@ -122,7 +122,7 @@ func executeQueryPlanRPC[T any](
 	call func(context.Context, viewpb.QueryPlanServiceClient) (T, error),
 ) (T, *types.PChannelInfoAssigned, error) {
 	pchannel := funcutil.ToPhysicalChannel(vchannel)
-	logger := mlog.With(mlog.FieldPChannel(pchannel), mlog.String("handler", method))
+	logger := mlog.WithLazy(mlog.FieldPChannel(pchannel), mlog.String("handler", method))
 	return executeViewRPC(ctx, qvc, logger, pchannel, strong, method, func(ctx context.Context, assign *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
 		client, err := qvc.queryPlanService.GetService(ctx)
 		if err != nil {
@@ -140,7 +140,7 @@ func executeViewQueryRPC[T any](
 	method string,
 	call func(context.Context, viewpb.ViewQueryServiceClient) (T, error),
 ) (T, error) {
-	logger := mlog.With(mlog.FieldPChannel(pchannel.Name), mlog.String("handler", method))
+	logger := mlog.WithLazy(mlog.FieldPChannel(pchannel.Name), mlog.String("handler", method))
 	if source := contextutil.QueryWALReplica(ctx); source != nil {
 		var zero T
 		if source.Channel.Name != pchannel.Name {
