@@ -25,7 +25,6 @@ import "C"
 
 import (
 	"context"
-	"sync"
 	"unsafe"
 )
 
@@ -34,31 +33,22 @@ import (
 // proper cleanup to prevent use-after-free issues.
 type CancellationGuard struct {
 	source C.CLoadCancellationSource
-	wg     sync.WaitGroup
-	done   chan struct{}
+	stop   func() bool
+	done   chan struct{} // closed after the cancellation has reached the C layer
 }
 
 // NewCancellationGuard creates a new CancellationGuard that monitors the provided
-// context for cancellation and propagates it to the C layer.
+// context for cancellation and propagates it to the C layer. Searches take a guard
+// for every segment, so a goroutine runs only if the context is canceled.
 func NewCancellationGuard(ctx context.Context) *CancellationGuard {
-	source := C.NewLoadCancellationSource()
-	done := make(chan struct{})
-
 	guard := &CancellationGuard{
-		source: source,
-		done:   done,
+		source: C.NewLoadCancellationSource(),
+		done:   make(chan struct{}),
 	}
-
-	guard.wg.Add(1)
-	go func() {
-		defer guard.wg.Done()
-		select {
-		case <-ctx.Done():
-			C.CancelLoadCancellationSource(source)
-		case <-done:
-		}
-	}()
-
+	guard.stop = context.AfterFunc(ctx, func() {
+		defer close(guard.done)
+		C.CancelLoadCancellationSource(guard.source)
+	})
 	return guard
 }
 
@@ -67,11 +57,12 @@ func (g *CancellationGuard) Source() unsafe.Pointer {
 	return unsafe.Pointer(g.source)
 }
 
-// Close releases the cancellation guard resources.
-// It signals the monitoring goroutine to stop and waits for it to complete
-// before releasing the C resources, preventing use-after-free.
+// Close releases the cancellation guard resources. Call it exactly once.
+// It waits for a cancellation that has already started before releasing the
+// C resources, preventing use-after-free.
 func (g *CancellationGuard) Close() {
-	close(g.done)
-	g.wg.Wait()
+	if !g.stop() {
+		<-g.done
+	}
 	C.ReleaseLoadCancellationSource(g.source)
 }

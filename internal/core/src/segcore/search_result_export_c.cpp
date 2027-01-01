@@ -531,6 +531,28 @@ BuildSearchResultBatch(
     }
 }
 
+void
+FillChunkSizes(const SearchResult* search_result, int64_t* chunk_sizes) {
+    auto nq = search_result->total_nq_;
+    const auto& prefix = search_result->topk_per_nq_prefix_sum_;
+    if (nq == 0) {
+        chunk_sizes[0] = 0;
+    } else if (prefix.size() == static_cast<size_t>(nq + 1)) {
+        for (int64_t i = 0; i < nq; i++) {
+            chunk_sizes[i] = prefix[i + 1] - prefix[i];
+        }
+    } else {
+        // Some no-hit paths only set total_nq_/unity_topK_ and leave the
+        // per-NQ prefix vector empty. Legacy stream export returned one empty
+        // batch per NQ for those results; keep the RecordBatch export contract
+        // equivalent by reporting zero rows for every NQ.
+        AssertInfo(prefix.empty() && (search_result->unity_topK_ == 0 ||
+                                      search_result->seg_offsets_.empty()),
+                   "topk_per_nq_prefix_sum size does not match total_nq");
+        std::fill_n(chunk_sizes, nq, 0);
+    }
+}
+
 CStatus
 PopulateChunkSizes(SearchResult* search_result,
                    int64_t** out_chunk_sizes,
@@ -538,38 +560,14 @@ PopulateChunkSizes(SearchResult* search_result,
     AssertInfo(out_chunk_sizes != nullptr, "null chunk sizes output");
     AssertInfo(out_num_chunks != nullptr, "null chunk size count output");
 
-    auto nq = search_result->total_nq_;
-    auto num_chunks = std::max(nq, int64_t(1));
+    auto num_chunks = std::max(search_result->total_nq_, int64_t(1));
     ChunkSizesPtr chunk_sizes(
         static_cast<int64_t*>(malloc(sizeof(int64_t) * num_chunks)));
     if (chunk_sizes == nullptr) {
         return milvus::FailureCStatus(milvus::ErrorCode::UnexpectedError,
                                       "failed to allocate Arrow chunk sizes");
     }
-
-    if (nq == 0) {
-        chunk_sizes.get()[0] = 0;
-    } else if (search_result->topk_per_nq_prefix_sum_.size() ==
-               static_cast<size_t>(nq + 1)) {
-        const auto& prefix = search_result->topk_per_nq_prefix_sum_;
-        for (int64_t i = 0; i < nq; i++) {
-            chunk_sizes.get()[i] = prefix[i + 1] - prefix[i];
-        }
-    } else if (search_result->topk_per_nq_prefix_sum_.empty() &&
-               (search_result->unity_topK_ == 0 ||
-                search_result->seg_offsets_.empty())) {
-        // Some no-hit paths only set total_nq_/unity_topK_ and leave the
-        // per-NQ prefix vector empty. Legacy stream export returned one empty
-        // batch per NQ for those results; keep the RecordBatch export contract
-        // equivalent by reporting zero rows for every NQ.
-        for (int64_t i = 0; i < nq; i++) {
-            chunk_sizes.get()[i] = 0;
-        }
-    } else {
-        return milvus::FailureCStatus(
-            milvus::ErrorCode::UnexpectedError,
-            "topk_per_nq_prefix_sum size does not match total_nq");
-    }
+    FillChunkSizes(search_result, chunk_sizes.get());
 
     *out_chunk_sizes = chunk_sizes.release();
     *out_num_chunks = num_chunks;
@@ -1327,6 +1325,108 @@ FillOutputFieldsOrderedImpl(CSearchResult* search_results,
             "failed to serialize SearchResultData proto");
     } catch (folly::FutureCancellation& e) {
         return milvus::FailureCStatus(milvus::ErrorCode::FollyCancel, e.what());
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+GetSearchResultLayout(CSearchResult c_search_result,
+                      CSearchPlan c_plan,
+                      CSearchResultLayout* out_layout) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        AssertInfo(c_search_result != nullptr, "null search result");
+        AssertInfo(c_plan != nullptr, "null search plan");
+        AssertInfo(out_layout != nullptr, "null search result layout output");
+        const auto* result = static_cast<const SearchResult*>(c_search_result);
+        const auto* plan = static_cast<const milvus::query::Plan*>(c_plan);
+        AssertSearchResultReadLease(result);
+        *out_layout = {};
+        if (result->element_level_ ||
+            plan->plan_node_->search_info_.has_group_by()) {
+            return milvus::SuccessCStatus();
+        }
+        const auto rows = result->seg_offsets_.size();
+        auto pk_type = result->pk_type_;
+        if (rows == 0) {
+            // No key was read. Keep the column type declared by the schema.
+            auto pk_field_id = plan->schema_->get_primary_field_id();
+            pk_type = pk_field_id.has_value()
+                          ? plan->schema_->GetFieldType(*pk_field_id)
+                          : milvus::DataType::INT64;
+        } else {
+            AssertInfo(result->topk_per_nq_prefix_sum_.size() ==
+                               static_cast<size_t>(result->total_nq_ + 1) &&
+                           result->topk_per_nq_prefix_sum_.back() == rows,
+                       "topk_per_nq_prefix_sum_ does not match {} rows of {} "
+                       "queries",
+                       rows,
+                       result->total_nq_);
+            AssertInfo(result->primary_keys_.size() == rows &&
+                           result->distances_.size() == rows,
+                       "search result has {} rows, {} primary keys and {} "
+                       "scores",
+                       rows,
+                       result->primary_keys_.size(),
+                       result->distances_.size());
+        }
+        int64_t id_data_bytes = -1;
+        if (pk_type != milvus::DataType::INT64) {
+            id_data_bytes = 0;
+            for (const auto& pk : result->primary_keys_) {
+                id_data_bytes += std::get<std::string>(pk).size();
+            }
+            if (id_data_bytes > std::numeric_limits<int32_t>::max()) {
+                return milvus::SuccessCStatus();
+            }
+        }
+        *out_layout = {static_cast<int64_t>(rows),
+                       std::max(result->total_nq_, int64_t(1)),
+                       id_data_bytes};
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+CopySearchResultColumns(CSearchResult c_search_result,
+                        void* id_data,
+                        int32_t* id_offsets,
+                        float* scores,
+                        int64_t* seg_offsets,
+                        int64_t* chunk_sizes) {
+    SCOPE_CGO_CALL_METRIC();
+    try {
+        AssertInfo(c_search_result != nullptr && chunk_sizes != nullptr,
+                   "null search result columns");
+        auto* result = static_cast<SearchResult*>(c_search_result);
+        FillChunkSizes(result, chunk_sizes);
+        if (id_offsets != nullptr) {
+            id_offsets[0] = 0;
+        }
+        const auto rows = result->seg_offsets_.size();
+        if (rows == 0) {
+            return milvus::SuccessCStatus();
+        }
+        milvus::segcore::SortEqualScoresByPks(result);
+        std::copy_n(result->distances_.begin(), rows, scores);
+        std::copy_n(result->seg_offsets_.begin(), rows, seg_offsets);
+        if (id_offsets == nullptr) {
+            auto* ids = static_cast<int64_t*>(id_data);
+            for (size_t i = 0; i < rows; ++i) {
+                ids[i] = std::get<int64_t>(result->primary_keys_[i]);
+            }
+            return milvus::SuccessCStatus();
+        }
+        auto* bytes = static_cast<char*>(id_data);
+        int32_t end = 0;
+        for (size_t i = 0; i < rows; ++i) {
+            const auto& id = std::get<std::string>(result->primary_keys_[i]);
+            std::copy(id.begin(), id.end(), bytes + end);
+            end += id.size();
+            id_offsets[i + 1] = end;
+        }
+        return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
 }

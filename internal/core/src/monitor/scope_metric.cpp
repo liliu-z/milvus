@@ -1,6 +1,4 @@
 #include <chrono>
-#include <string>
-#include <utility>
 
 #include "common/PrometheusClient.h"
 #include "glog/logging.h"
@@ -29,8 +27,8 @@ const prometheus::Histogram::BucketBoundaries cgoCallDurationbuckets = {
 };
 
 // One histogram per function name (label)
-static inline prometheus::Histogram&
-GetHistogram(std::string&& func) {
+prometheus::Histogram&
+GetCgoCallHistogram(const char* func) {
     static auto& hist_family =
         prometheus::BuildHistogram()
             .Name("milvus_cgocall_duration_seconds")
@@ -38,11 +36,14 @@ GetHistogram(std::string&& func) {
             .Register(getPrometheusClient().GetRegistry());
 
     // default buckets: [0.005, 0.01, ..., 1.0]
-    return hist_family.Add({{"func", std::move(func)}}, cgoCallDurationbuckets);
+    return hist_family.Add({{"func", func}}, cgoCallDurationbuckets);
 }
 
-FuncScopeMetric::FuncScopeMetric(const char* f)
-    : func_(f), start_(std::chrono::high_resolution_clock::now()) {
+FuncScopeMetric::FuncScopeMetric(const char* func,
+                                 prometheus::Histogram& histogram)
+    : func_(func),
+      histogram_(histogram),
+      start_(std::chrono::high_resolution_clock::now()) {
 }
 
 FuncScopeMetric::~FuncScopeMetric() {
@@ -55,7 +56,6 @@ FuncScopeMetric::~FuncScopeMetric() {
                  duration_sec);
     }
     // record prometheus metric
-    auto& hist = GetHistogram(std::move(func_));
-    hist.Observe(duration_sec);
+    histogram_.Observe(duration_sec);
 }
 }  // namespace milvus::monitor

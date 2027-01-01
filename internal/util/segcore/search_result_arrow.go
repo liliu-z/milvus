@@ -32,7 +32,9 @@ import (
 	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/cdata"
+	"github.com/apache/arrow/go/v17/arrow/memory"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -125,6 +127,77 @@ func consumeSearchResultArrowRecordBatch(
 	return record, chunkSizes, nil
 }
 
+func systemColumnSchema(idType arrow.DataType) *arrow.Schema {
+	return arrow.NewSchema([]arrow.Field{
+		{Name: "$id", Type: idType, Nullable: true},
+		{Name: "$score", Type: arrow.PrimitiveTypes.Float32, Nullable: true},
+		{Name: "$seg_offset", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+	}, nil)
+}
+
+var (
+	int64IDColumns  = systemColumnSchema(arrow.PrimitiveTypes.Int64)
+	stringIDColumns = systemColumnSchema(arrow.BinaryTypes.String)
+)
+
+// copySearchResultColumns copies the system columns of a prepared result into
+// Go memory. Every segment of every search exports them, so this avoids building
+// and importing the same small Arrow schema and arrays through the C Data
+// Interface. It returns nil for results with group-by or element columns.
+func copySearchResultColumns(result *SearchResult, plan *SearchPlan) (arrow.Record, []int64, error) {
+	var layout C.CSearchResultLayout
+	status := C.GetSearchResultLayout(result.cSearchResult, plan.cSearchPlan, &layout)
+	runtime.KeepAlive(plan)
+	if err := ConsumeCStatusIntoError(&status); err != nil || layout.num_chunks == 0 {
+		return nil, nil, err
+	}
+
+	rows := int(layout.num_rows)
+	scores := make([]float32, rows)
+	segOffsets := make([]int64, rows)
+	chunkSizes := make([]int64, int(layout.num_chunks))
+	schema, idBuffers := int64IDColumns, []*memory.Buffer{nil, nil}
+	var idData []byte
+	var idOffsets []int32
+	if layout.id_data_bytes < 0 {
+		idData = arrow.Int64Traits.CastToBytes(make([]int64, rows))
+	} else {
+		schema = stringIDColumns
+		idData = make([]byte, int(layout.id_data_bytes))
+		idOffsets = make([]int32, rows+1)
+		idBuffers = append(idBuffers, nil)
+		idBuffers[1] = memory.NewBufferBytes(arrow.Int32Traits.CastToBytes(idOffsets))
+	}
+	idBuffers[len(idBuffers)-1] = memory.NewBufferBytes(idData)
+
+	status = C.CopySearchResultColumns(
+		result.cSearchResult,
+		unsafe.Pointer(unsafe.SliceData(idData)),
+		(*C.int32_t)(unsafe.Pointer(unsafe.SliceData(idOffsets))),
+		(*C.float)(unsafe.Pointer(unsafe.SliceData(scores))),
+		(*C.int64_t)(unsafe.Pointer(unsafe.SliceData(segOffsets))),
+		(*C.int64_t)(unsafe.Pointer(&chunkSizes[0])),
+	)
+	runtime.KeepAlive(result)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, nil, err
+	}
+
+	buffers := [][]*memory.Buffer{
+		idBuffers,
+		{nil, memory.NewBufferBytes(arrow.Float32Traits.CastToBytes(scores))},
+		{nil, memory.NewBufferBytes(arrow.Int64Traits.CastToBytes(segOffsets))},
+	}
+	columns := make([]arrow.Array, len(buffers))
+	for i, buffers := range buffers {
+		data := array.NewData(schema.Field(i).Type, rows, buffers, nil, 0, 0)
+		columns[i] = array.MakeFromData(data)
+		data.Release()
+		defer columns[i].Release()
+	}
+	return array.NewRecord(schema, columns, int64(rows)), chunkSizes, nil
+}
+
 // ExportSearchResultAsArrowRecordBatchWithInputPlan exports system columns and
 // the logical scalar/JSON-path columns declared by the serialized input plan.
 // An empty input plan exports only system columns. The returned chunk sizes are
@@ -149,6 +222,8 @@ func ExportSearchResultAsArrowRecordBatchWithInputPlan(
 	var inputPlanPtr unsafe.Pointer
 	if len(inputPlanBlob) > 0 {
 		inputPlanPtr = unsafe.Pointer(&inputPlanBlob[0])
+	} else if record, chunkSizes, err := copySearchResultColumns(result, plan); err != nil || record != nil {
+		return record, chunkSizes, err
 	}
 
 	var cSchema C.struct_ArrowSchema

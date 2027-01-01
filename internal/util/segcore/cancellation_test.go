@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCancellationGuard_Creation(t *testing.T) {
@@ -52,20 +53,28 @@ func TestCancellationGuard_CloseIsIdempotent(t *testing.T) {
 	// Close should be safe to call
 	guard.Close()
 
-	// Note: Calling Close() twice would cause a panic due to closing
-	// a closed channel, so we only test single close here
+	// Note: a second Close() would release the C source twice,
+	// so we only test single close here
+}
+
+// canceled reports whether the cancellation has reached the C source.
+func canceled(guard *CancellationGuard) bool {
+	select {
+	case <-guard.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func TestCancellationGuard_ContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	guard := NewCancellationGuard(ctx)
+	require.False(t, canceled(guard))
 
-	// Cancel the context
 	cancel()
 
-	// Give the goroutine time to process the cancellation
-	time.Sleep(10 * time.Millisecond)
-
+	require.Eventually(t, func() bool { return canceled(guard) }, 5*time.Second, time.Millisecond)
 	// Close should still work properly after context cancellation
 	guard.Close()
 }
@@ -79,8 +88,24 @@ func TestCancellationGuard_CloseBeforeContextCancel(t *testing.T) {
 	// Close the guard before context is canceled
 	guard.Close()
 
-	// Context cancel after guard close should not cause issues
+	// The released source must not be touched by a later cancellation.
 	cancel()
+	select {
+	case <-guard.done:
+		t.Fatal("cancellation used a released source")
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+// Close must not release the source under a cancellation that is still running.
+func TestCancellationGuard_CloseWaitsForCancellation(t *testing.T) {
+	for range 2000 {
+		ctx, cancel := context.WithCancel(context.Background())
+		guard := NewCancellationGuard(ctx)
+		cancel() // Starts the propagation in its own goroutine.
+		guard.Close()
+		require.True(t, canceled(guard))
+	}
 }
 
 func TestCancellationGuard_ConcurrentAccess(t *testing.T) {

@@ -876,6 +876,168 @@ TEST(
     }
 }
 
+// The flat copy is a second encoding of the same rows. Compare it with the
+// Arrow export for every layout it accepts.
+TEST(SearchResultExport, CopySearchResultColumnsMatchesArrowExport) {
+    enum class Rows { kTied, kEmptyWithPrefix, kEmptyWithoutPrefix };
+    for (bool string_pk : {false, true}) {
+        for (auto rows :
+             {Rows::kTied, Rows::kEmptyWithPrefix, Rows::kEmptyWithoutPrefix}) {
+            SCOPED_TRACE(fmt::format(
+                "string_pk={} rows={}", string_pk, static_cast<int>(rows)));
+            const auto pk_type =
+                string_pk ? DataType::VARCHAR : DataType::INT64;
+            auto schema = std::make_shared<Schema>();
+            auto pk_fid = schema->AddDebugField("pk", pk_type);
+            schema->set_primary_field_id(pk_fid);
+            Plan plan(schema);
+            plan.plan_node_ = std::make_unique<VectorPlanNode>();
+
+            // Equal scores arrive in descending key order, so each export has
+            // to sort them itself. The second query has no hit.
+            auto fill = [&](SearchResult& sr) {
+                sr.total_nq_ = 3;
+                if (rows == Rows::kEmptyWithoutPrefix) {
+                    return;
+                }
+                sr.unity_topK_ = 4;
+                if (rows == Rows::kEmptyWithPrefix) {
+                    sr.topk_per_nq_prefix_sum_ = {0, 0, 0, 0};
+                    return;
+                }
+                sr.pk_type_ = pk_type;
+                sr.seg_offsets_ = {7, 3, 9, 1, 5, 2};
+                sr.distances_ = {0.9f, 0.5f, 0.5f, 0.5f, 0.8f, 0.8f};
+                for (int64_t id : {40, 30, 20, 10, 60, 50}) {
+                    sr.primary_keys_.push_back(
+                        string_pk ? PkType(std::string(id / 10, 'a') +
+                                           std::to_string(id))
+                                  : PkType(id));
+                }
+                sr.topk_per_nq_prefix_sum_ = {0, 4, 4, 6};
+            };
+            SearchResult arrow_input;
+            SearchResult flat_input;
+            fill(arrow_input);
+            fill(flat_input);
+
+            ArrowSchema out_schema{};
+            ArrowArray out_array{};
+            int64_t* arrow_chunks = nullptr;
+            int64_t num_chunks = 0;
+            auto status =
+                ExportSearchResultAsArrowRecordBatchWithInputPlan(&arrow_input,
+                                                                  &plan,
+                                                                  nullptr,
+                                                                  0,
+                                                                  &out_schema,
+                                                                  &out_array,
+                                                                  &arrow_chunks,
+                                                                  &num_chunks,
+                                                                  nullptr);
+            [[maybe_unused]] auto chunks_guard = AdoptChunkSizes(arrow_chunks);
+            ASSERT_EQ(status.error_code, 0) << status.error_msg;
+            auto imported = ImportExportedRecordBatch(&out_array, &out_schema);
+            ASSERT_TRUE(imported.ok()) << imported.status().ToString();
+            auto batch = *imported;
+
+            CSearchResultLayout layout{};
+            status = GetSearchResultLayout(&flat_input, &plan, &layout);
+            ASSERT_EQ(status.error_code, 0) << status.error_msg;
+            ASSERT_EQ(layout.num_rows, batch->num_rows());
+            ASSERT_EQ(layout.num_chunks, num_chunks);
+            ASSERT_EQ(layout.id_data_bytes < 0, !string_pk);
+
+            std::vector<int64_t> int_ids(layout.num_rows);
+            std::string string_ids(std::max<int64_t>(layout.id_data_bytes, 0),
+                                   '?');
+            std::vector<int32_t> id_offsets(layout.num_rows + 1, -1);
+            std::vector<float> scores(layout.num_rows);
+            std::vector<int64_t> seg_offsets(layout.num_rows);
+            std::vector<int64_t> chunks(layout.num_chunks, -1);
+            status = CopySearchResultColumns(
+                &flat_input,
+                string_pk ? static_cast<void*>(string_ids.data())
+                          : static_cast<void*>(int_ids.data()),
+                string_pk ? id_offsets.data() : nullptr,
+                scores.data(),
+                seg_offsets.data(),
+                chunks.data());
+            ASSERT_EQ(status.error_code, 0) << status.error_msg;
+
+            EXPECT_EQ(
+                chunks,
+                std::vector<int64_t>(arrow_chunks, arrow_chunks + num_chunks));
+            auto arrow_scores =
+                std::static_pointer_cast<arrow::FloatArray>(batch->column(1));
+            auto arrow_offsets =
+                std::static_pointer_cast<arrow::Int64Array>(batch->column(2));
+            for (int64_t i = 0; i < layout.num_rows; ++i) {
+                EXPECT_EQ(scores[i], arrow_scores->Value(i));
+                EXPECT_EQ(seg_offsets[i], arrow_offsets->Value(i));
+            }
+            if (string_pk) {
+                ASSERT_EQ(batch->column(0)->type_id(), arrow::Type::STRING);
+                EXPECT_EQ(id_offsets.front(), 0);
+                EXPECT_EQ(id_offsets.back(), layout.id_data_bytes);
+                auto ids = std::static_pointer_cast<arrow::StringArray>(
+                    batch->column(0));
+                for (int64_t i = 0; i < layout.num_rows; ++i) {
+                    EXPECT_EQ(
+                        string_ids.substr(id_offsets[i],
+                                          id_offsets[i + 1] - id_offsets[i]),
+                        ids->GetString(i));
+                }
+            } else {
+                ASSERT_EQ(batch->column(0)->type_id(), arrow::Type::INT64);
+                auto ids = std::static_pointer_cast<arrow::Int64Array>(
+                    batch->column(0));
+                for (int64_t i = 0; i < layout.num_rows; ++i) {
+                    EXPECT_EQ(int_ids[i], ids->Value(i));
+                }
+            }
+        }
+    }
+}
+
+TEST(SearchResultExport, GetSearchResultLayoutRejectsOtherResults) {
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+    Plan plan(schema);
+    plan.plan_node_ = std::make_unique<VectorPlanNode>();
+    CSearchResultLayout layout{1, 1, 1};
+
+    SearchResult element;
+    element.total_nq_ = 1;
+    element.element_level_ = true;
+    auto status = GetSearchResultLayout(&element, &plan, &layout);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    EXPECT_EQ(layout.num_chunks, 0)
+        << "$element_indices needs the Arrow export";
+
+    SearchResult plain;
+    plain.total_nq_ = 1;
+    plan.plan_node_->search_info_.group_by_field_ids_ = {pk_fid};
+    layout = {1, 1, 1};
+    status = GetSearchResultLayout(&plain, &plan, &layout);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    EXPECT_EQ(layout.num_chunks, 0) << "$group_by needs the Arrow export";
+    plan.plan_node_->search_info_.group_by_field_ids_.clear();
+
+    // Rows that were not prepared have neither a prefix nor keys.
+    plain.unity_topK_ = 1;
+    plain.seg_offsets_ = {10};
+    plain.distances_ = {1.0f};
+    status = GetSearchResultLayout(&plain, &plan, &layout);
+    EXPECT_NE(status.error_code, 0);
+    free(const_cast<char*>(status.error_msg));
+    plain.topk_per_nq_prefix_sum_ = {0, 1};
+    status = GetSearchResultLayout(&plain, &plan, &layout);
+    EXPECT_NE(status.error_code, 0);
+    free(const_cast<char*>(status.error_msg));
+}
+
 TEST(
     SearchResultExport,
     ExportSearchResultAsArrowRecordBatchWithInputPlan_MultiFieldGroupByColumns) {

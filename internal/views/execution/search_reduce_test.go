@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -885,6 +886,97 @@ func TestFillOutputFieldsOrdered_NoCMemoryLeak(t *testing.T) {
 	}
 	retained := call()
 	assertNoCHeapLeak(t, retained, func() { call() })
+}
+
+// Without an input plan the system columns are copied directly instead of going
+// through the C Data Interface. Any input plan keeps the latter, so the two
+// exports of one search must agree on the columns they share.
+func TestExportSystemColumnsMatchesInputPlanExport(t *testing.T) {
+	const rows, nq, topK = 40, 3, 25
+	for _, pkType := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+		t.Run(pkType.String(), func(t *testing.T) {
+			var pkField, scalarField *schemapb.FieldSchema
+			for _, field := range mock_segcore.GenTestCollectionSchema("", pkType, true).GetFields() {
+				switch {
+				case field.GetIsPrimaryKey():
+					pkField = field
+				case field.GetDataType() == schemapb.DataType_Int32:
+					scalarField = field
+				}
+			}
+			ts := executiontest.NewSegments(t, 1, rows, executiontest.Options{
+				NQ: nq, TopK: topK, PKType: pkType,
+				MutateInsertData: func(_ int, data *storage.InsertData) {
+					for _, field := range data.Data {
+						// Every row ties, so both exports have to order by key.
+						if vectors, ok := field.(*storage.FloatVectorFieldData); ok {
+							for row := 1; row < rows; row++ {
+								copy(vectors.Data[row*vectors.Dim:(row+1)*vectors.Dim], vectors.Data[:vectors.Dim])
+							}
+						}
+					}
+					for row := range rows {
+						switch keys := data.Data[pkField.GetFieldID()].(type) {
+						case *storage.Int64FieldData:
+							keys.Data[row] = int64(rows - row)
+						case *storage.StringFieldData:
+							keys.Data[row] = strconv.Itoa(rows - row)
+						}
+					}
+				},
+			})
+			defer ts.Cleanup()
+			plan := ts.SearchReq.Plan()
+			inputPlan, err := segcore.MarshalFunctionChainInputPlan(&chain.DataFrameInputPlan{Inputs: []chain.ResolvedChainInput{{
+				LogicalName: scalarField.GetName(), SourceFieldID: scalarField.GetFieldID(), DataType: scalarField.GetDataType(),
+			}}})
+			require.NoError(t, err)
+
+			// Export sorts ties in place, so each export gets its own result.
+			export := func(blob []byte) (arrow.Record, []int64) {
+				result, err := ts.Segments[0].Search(t.Context(), ts.SearchReq)
+				require.NoError(t, err)
+				defer result.Release()
+				_, err = segcore.PrepareSearchResultsForExport(t.Context(), plan, ts.SearchReq.PlaceholderGroup(),
+					[]*segcore.SearchResult{result}, []int64{nq}, []int64{topK})
+				require.NoError(t, err)
+				record, chunks, err := segcore.ExportSearchResultAsArrowRecordBatchWithInputPlan(t.Context(), result, plan, blob)
+				require.NoError(t, err)
+				return record, chunks
+			}
+			compare := func(rowsPerNQ int64) {
+				want, wantChunks := export(inputPlan)
+				defer want.Release()
+				got, gotChunks := export(nil)
+				defer got.Release()
+
+				require.Equal(t, []int64{rowsPerNQ, rowsPerNQ, rowsPerNQ}, wantChunks)
+				require.Equal(t, wantChunks, gotChunks)
+				require.EqualValues(t, 3, got.NumCols())
+				require.EqualValues(t, 4, want.NumCols())
+				for i := range int(got.NumCols()) {
+					require.True(t, want.Schema().Field(i).Equal(got.Schema().Field(i)), "want %s, got %s", want.Schema().Field(i), got.Schema().Field(i))
+					require.True(t, array.Equal(want.Column(i), got.Column(i)), "want %s, got %s", want.Column(i), got.Column(i))
+				}
+			}
+			compare(topK)
+
+			// A segment without hits still has to export typed columns.
+			var deleted storage.PrimaryKeys
+			switch keys := ts.InsertData[0].Data[pkField.GetFieldID()].(type) {
+			case *storage.Int64FieldData:
+				int64Keys := storage.NewInt64PrimaryKeys(rows)
+				int64Keys.AppendRaw(keys.Data...)
+				deleted = int64Keys
+			case *storage.StringFieldData:
+				stringKeys := storage.NewVarcharPrimaryKeys(rows)
+				stringKeys.AppendRaw(keys.Data...)
+				deleted = stringKeys
+			}
+			require.NoError(t, ts.Segments[0].Delete(t.Context(), deleted, slices.Repeat([]typeutil.Timestamp{rows + 1}, rows)))
+			compare(0)
+		})
+	}
 }
 
 func TestExportSearchResultAsArrowRecordBatchWithInputPlan_NoCMemoryLeak(t *testing.T) {
