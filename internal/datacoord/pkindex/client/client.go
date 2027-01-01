@@ -21,7 +21,6 @@ import (
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -137,7 +136,7 @@ func getDialOptions(rb resolver.Builder) []grpc.DialOption {
 		grpc.WithTransportCredentials(creds),
 		grpc.WithChainUnaryInterceptor(
 			mlog.UnaryClientInterceptor(),
-			otelgrpc.UnaryClientInterceptor(tracer.GetInterceptorOpts()...),
+			tracer.UnaryClientInterceptor(),
 			interceptor.ClusterInjectionUnaryClientInterceptor(),
 		),
 		grpc.WithReturnConnectionError(),
