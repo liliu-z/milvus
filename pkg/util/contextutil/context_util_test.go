@@ -73,10 +73,10 @@ func TestSetToIncomingContext(t *testing.T) {
 
 func TestGetCurUserFromContext(t *testing.T) {
 	_, err := GetCurUserFromContext(context.Background())
-	assert.Error(t, err)
+	assert.ErrorContains(t, err, "fail to get md from the context")
 
 	_, err = GetCurUserFromContext(metadata.NewIncomingContext(context.Background(), metadata.New(map[string]string{})))
-	assert.Error(t, err)
+	assert.ErrorContains(t, err, "fail to get authorization from the md")
 
 	_, err = GetCurUserFromContext(GetContext(context.Background(), "123456"))
 	assert.Error(t, err)

@@ -29,15 +29,7 @@ func EncodeQueryViewPChannelToOutgoingContext(ctx context.Context, pchannel type
 }
 
 func DecodeQueryViewPChannelFromIncomingContext(ctx context.Context) (types.PChannelInfo, error) {
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return types.PChannelInfo{}, status.NewInvalidArgument("query view pchannel metadata is missing")
-	}
-	return decodeQueryViewPChannelMetadata(md)
-}
-
-func decodeQueryViewPChannelMetadata(md metadata.MD) (types.PChannelInfo, error) {
-	name := firstQueryViewMetadataValue(md, queryViewPChannelNameMetadataKey)
+	name := firstIncomingValue(ctx, queryViewPChannelNameMetadataKey)
 	if name == "" {
 		return types.PChannelInfo{}, status.NewInvalidArgument("query view pchannel name is missing")
 	}
@@ -46,7 +38,7 @@ func decodeQueryViewPChannelMetadata(md metadata.MD) (types.PChannelInfo, error)
 		queryViewPChannelTermMetadataKey: &channel.Term,
 		queryViewReplicaIDMetadataKey:    &channel.WALReplicaID,
 	} {
-		if value := md.Get(key); len(value) > 0 {
+		if value := metadata.ValueFromIncomingContext(ctx, key); len(value) > 0 {
 			id, err := strconv.ParseInt(value[0], 10, 64)
 			if len(value) != 1 || err != nil || id <= 0 {
 				return types.PChannelInfo{}, status.NewInvalidArgument("invalid query view metadata %s", key)
@@ -57,7 +49,7 @@ func decodeQueryViewPChannelMetadata(md metadata.MD) (types.PChannelInfo, error)
 	if channel.Term == 0 && channel.WALReplicaID == 0 {
 		return types.PChannelInfo{}, status.NewInvalidArgument("query view route has neither a replica ID nor a writer term")
 	}
-	accessModeValue := firstQueryViewMetadataValue(md, queryViewPChannelAccessModeMetadataKey)
+	accessModeValue := firstIncomingValue(ctx, queryViewPChannelAccessModeMetadataKey)
 	switch accessModeValue {
 	case types.AccessModeRW.String():
 		channel.AccessMode = types.AccessModeRW
@@ -69,8 +61,8 @@ func decodeQueryViewPChannelMetadata(md metadata.MD) (types.PChannelInfo, error)
 	return channel, nil
 }
 
-func firstQueryViewMetadataValue(md metadata.MD, key string) string {
-	values := md.Get(key)
+func firstIncomingValue(ctx context.Context, key string) string {
+	values := metadata.ValueFromIncomingContext(ctx, key)
 	if len(values) == 0 {
 		return ""
 	}

@@ -110,12 +110,11 @@ func GetCurUserFromContext(ctx context.Context) (string, error) {
 }
 
 func GetAuthInfoFromContext(ctx context.Context) (string, string, error) {
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return "", "", merr.WrapErrParameterInvalidMsg("fail to get md from the context")
-	}
-	authorization, ok := md[strings.ToLower(util.HeaderAuthorize)]
-	if !ok || len(authorization) < 1 {
+	authorization := metadata.ValueFromIncomingContext(ctx, strings.ToLower(util.HeaderAuthorize))
+	if len(authorization) < 1 {
+		if _, ok := metadata.FromIncomingContext(ctx); !ok {
+			return "", "", merr.WrapErrParameterInvalidMsg("fail to get md from the context")
+		}
 		return "", "", merr.WrapErrParameterInvalidMsg("fail to get authorization from the md, %s:[token]", strings.ToLower(util.HeaderAuthorize))
 	}
 	token := authorization[0]

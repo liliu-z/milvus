@@ -552,11 +552,7 @@ func GetCurUserFromContextOrDefault(ctx context.Context) string {
 }
 
 func GetCurDBNameFromContextOrDefault(ctx context.Context) string {
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return util.DefaultDBName
-	}
-	dbNameData := md[strings.ToLower(util.HeaderDBName)]
+	dbNameData := metadata.ValueFromIncomingContext(ctx, strings.ToLower(util.HeaderDBName))
 	if len(dbNameData) < 1 || dbNameData[0] == "" {
 		return util.DefaultDBName
 	}
@@ -568,11 +564,7 @@ func GetCurDBNameFromContextOrDefault(ctx context.Context) string {
 // when no key is present; when the header carries multiple values the last one
 // wins, matching the client-side overwrite semantics.
 func GetIdempotencyKeyFromContext(ctx context.Context) string {
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return ""
-	}
-	values := md.Get(util.HeaderIdempotencyKey)
+	values := metadata.ValueFromIncomingContext(ctx, util.HeaderIdempotencyKey)
 	if len(values) == 0 {
 		return ""
 	}

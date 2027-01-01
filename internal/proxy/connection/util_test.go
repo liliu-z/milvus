@@ -13,14 +13,14 @@ func Test_getIdentifierFromContext(t *testing.T) {
 	t.Run("metadata not found", func(t *testing.T) {
 		ctx := context.TODO()
 		_, err := GetIdentifierFromContext(ctx)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "fail to get metadata from the context")
 	})
 
 	t.Run("no identifier", func(t *testing.T) {
 		md := metadata.New(map[string]string{})
 		ctx := metadata.NewIncomingContext(context.TODO(), md)
 		_, err := GetIdentifierFromContext(ctx)
-		assert.Error(t, err)
+		assert.ErrorContains(t, err, "no identifier found in metadata")
 	})
 
 	t.Run("invalid identifier", func(t *testing.T) {
