@@ -73,6 +73,16 @@ func getDialOptions(rb resolver.Builder) []grpc.DialOption {
 		panic(err)
 	}
 	dialOptions := cfg.GetDialOptionsFromConfig()
+	if cfg.CompressionEnabled.GetAsBool() {
+		// Override the pinned zstd with the configured algorithm, as
+		// grpcclient.ClientBase does. This connection only carries
+		// ViewQueryService, and every version that serves it registers all the
+		// algorithms the config accepts, so no peer rejects the encoding during
+		// a rolling upgrade: an older one does not know the service at all.
+		dialOptions = append(dialOptions, grpc.WithDefaultCallOptions(
+			grpc.UseCompressor(cfg.CompressionAlgorithm.GetValue()),
+		))
+	}
 	dialOptions = append(dialOptions,
 		grpc.WithBlock(),
 		grpc.WithDisableRetry(),

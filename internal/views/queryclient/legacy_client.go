@@ -218,12 +218,11 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 		i := i
 		g.Go(func() error {
 			plan, err := c.shardClient.Search(gCtx, &ShardSearchRequest{
-				TotalChannelNum: int32(len(vchannels)),
-				VChannel:        vchannels[i],
-				Req:             req.Req,
-				MVCC:            req.MVCC,
-				BarrierMVCC:     req.BarrierMVCC,
-				Reducer:         collector,
+				VChannel:    vchannels[i],
+				Req:         req.Req,
+				MVCC:        req.MVCC,
+				BarrierMVCC: req.BarrierMVCC,
+				Reducer:     collector,
 			})
 			if err != nil {
 				return err
@@ -310,14 +309,13 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 	vchannelStreams, shardPlans, streamPlans, err := openVchannelStreams(ctx, len(vchannels),
 		func(setupCtx context.Context, register func(context.CancelFunc), i int) ([]searchreducestream.ReduceStream, *ShardPlan, error) {
 			return c.shardClient.SearchStreams(ctx, &ShardSearchRequest{
-				TotalChannelNum: int32(len(vchannels)),
-				VChannel:        vchannels[i],
-				Req:             req.Req,
-				MVCC:            req.MVCC,
-				BarrierMVCC:     req.BarrierMVCC,
-				retryErrors:     req.RetryErrors,
-				setupCtx:        setupCtx,
-				registerCancel:  register,
+				VChannel:       vchannels[i],
+				Req:            req.Req,
+				MVCC:           req.MVCC,
+				BarrierMVCC:    req.BarrierMVCC,
+				retryErrors:    req.RetryErrors,
+				setupCtx:       setupCtx,
+				registerCancel: register,
 			}, chunkBytes)
 		}, func(streams []searchreducestream.ReduceStream) {
 			for _, stream := range streams {

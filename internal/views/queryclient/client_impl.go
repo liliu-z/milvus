@@ -257,12 +257,11 @@ func (c *viewQueryClientImpl) searchAllShards(
 		i := i
 		g.Go(func() error {
 			plan, err := c.shardClient.Search(gCtx, &ShardSearchRequest{
-				TotalChannelNum: int32(len(vchannels)),
-				VChannel:        vchannels[i],
-				Req:             req,
-				MVCC:            mvcc,
-				BarrierMVCC:     barrierMVCC,
-				Reducer:         searchReducer,
+				VChannel:    vchannels[i],
+				Req:         req,
+				MVCC:        mvcc,
+				BarrierMVCC: barrierMVCC,
+				Reducer:     searchReducer,
 			})
 			if err != nil {
 				return err
