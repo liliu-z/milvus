@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1684,8 +1685,9 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries or Hybrid sub-searches.
-	enableReduceStream := !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
+	enableReduceStream := !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool() &&
+		!t.resultFitsOneChunk(reduceStreamChunkBytes)
 	t.preAllocFactor = paramtable.Get().ProxyCfg.ReduceStreamPreAllocFactor.GetAsFloat()
 	searchRequest := t.SearchRequest
 	if enableReduceStream && len(t.orderByFields) > 0 &&
@@ -2518,6 +2520,19 @@ func (t *SearchTask) collectSearchResults(ctx context.Context) ([]*internalpb.Se
 				mlog.Int64("sourceID", res.GetBase().GetSourceID()))
 			return true
 		})
+		// resultBuf is unordered, and the reducers keep the first of equal
+		// candidates. Restore the shard order that Streaming Reduce merges in.
+		shards := make(map[string]int, len(t.queryViewPlans))
+		for i, plan := range t.queryViewPlans {
+			shards[plan.ShardID.VChannel] = i
+		}
+		position := func(result *internalpb.SearchResults) int {
+			for channel := range result.GetChannelsMvcc() { // Exactly one per shard result.
+				return shards[channel]
+			}
+			return 0
+		}
+		slices.SortStableFunc(toReduceResults, func(a, b *internalpb.SearchResults) int { return position(a) - position(b) })
 		return toReduceResults, nil
 	}
 }

@@ -369,6 +369,14 @@ var (
 	_ queryreducestream.ReduceStream  = (*fakeLegacyQueryStream)(nil)
 )
 
+// streamSmallResults keeps results that fit one Chunk on Streaming Reduce.
+func streamSmallResults(t *testing.T) {
+	t.Helper()
+	params, item := paramtable.Get(), &paramtable.Get().ProxyCfg.ReduceStreamChunkBytes
+	require.NoError(t, params.Save(item.Key, "1"))
+	t.Cleanup(func() { require.NoError(t, params.Reset(item.Key)) })
+}
+
 func newQueryViewSearchTask(t *testing.T, legacy queryclient.LegacyClient, topK int64) *SearchTask {
 	t.Helper()
 	params := paramtable.Get()
@@ -1145,6 +1153,7 @@ func TestQueryAndSearchStreamCloseOnlyError(t *testing.T) {
 }
 
 func TestQueryTaskGlobalAggregationBatchParity(t *testing.T) {
+	streamSmallResults(t)
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64, Nullable: true},

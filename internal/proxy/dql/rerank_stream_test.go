@@ -46,6 +46,7 @@ import (
 )
 
 func TestRerankStreamingMatchesBatch(t *testing.T) {
+	streamSmallResults(t)
 	for _, tc := range []struct {
 		name          string
 		dynamic       bool

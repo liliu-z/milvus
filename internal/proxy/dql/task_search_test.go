@@ -5738,6 +5738,7 @@ func TestSearchTask_FunctionChainRerankMeta(t *testing.T) {
 			require.Equal(t, batch.SerializedExprPlan, streamed.SerializedExprPlan)
 
 			// Exercise both transport modes with identical worker candidates.
+			streamSmallResults(t)
 			params := paramtable.Get()
 			key := params.ProxyCfg.EnableReduceStream.Key
 			old := params.ProxyCfg.EnableReduceStream.GetValue()
@@ -5804,6 +5805,7 @@ func TestSearchTask_FunctionChainRerankMeta(t *testing.T) {
 	})
 
 	t.Run("ordinary boost-only search uses configured reduction", func(t *testing.T) {
+		streamSmallResults(t)
 		for _, count := range []int{1, 2} {
 			request := newRequest()
 			request.FunctionScore = &schemapb.FunctionScore{}
@@ -6319,6 +6321,7 @@ func TestSearchTask_HybridSubSearchFunctionChains(t *testing.T) {
 		old := item.GetValue()
 		t.Cleanup(func() { require.NoError(t, params.Save(item.Key, old)) })
 		require.NoError(t, params.Save(item.Key, "true"))
+		streamSmallResults(t)
 		legacy := &fakeLegacyQueryClient{searchResult: &queryclient.LegacySearchResult{SubStreams: streams}}
 		task.viewQueryClient = &fakeLegacyViewQueryClient{legacy: legacy}
 		require.NoError(t, task.executeByQueryView(ctx))
@@ -8369,6 +8372,7 @@ func TestSearchTask_SearchRequeryPolicy(t *testing.T) {
 			})
 			require.NoError(t, params.Save(params.CommonCfg.SearchRequeryPolicy.Key, "OutputVector"))
 			require.NoError(t, params.Save(params.ProxyCfg.EnableReduceStream.Key, strconv.FormatBool(stream)))
+			streamSmallResults(t)
 			task := buildTask([]string{"v"})
 			task.Base = &commonpb.MsgBase{Timestamp: 1}
 			task.Nq, task.request.Nq = 2, 2

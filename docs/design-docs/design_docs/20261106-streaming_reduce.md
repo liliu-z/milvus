@@ -13,7 +13,7 @@ Batch fan-in retains complete child results before reduction. Replace that
 collection step with request-scoped `ReduceStream` composition to reduce retained
 input and avoid receiving unused result tails. Reuse the QueryView execution
 introduced by [PR #52977](https://github.com/milvus-io/milvus/pull/52977).
-Keep Batch reduction as the disabled/unsupported fallback (where adaptive replica selection and hedging apply). Supported Search and Query requests stay on native Streaming Reduce (`SearchOnViewStream`/`QueryOnViewStream`) without latency-weighted selection or hedging; connecting QueryView streaming paths to latency-weighted selection and hedging is a separate follow-up. Streaming segment execution and
+Keep Batch reduction for small results and as the disabled/unsupported fallback (where adaptive replica selection and hedging apply). Other supported Search and Query requests stay on native Streaming Reduce (`SearchOnViewStream`/`QueryOnViewStream`) without latency-weighted selection or hedging; connecting QueryView streaming paths to latency-weighted selection and hedging is a separate follow-up. Streaming segment execution and
 cross-request iterator sessions are outside this change.
 
 ### Data Flow
@@ -98,8 +98,8 @@ not resume from a partial position. See [Search](../../../internal/proxy/dql/tas
 
 | Server YAML key | Default | Notes |
 | --- | --- | --- |
-| `proxy.reduceStream.enabled` | `true` | Streaming Search and Query stay on native `SearchOnViewStream`/`QueryOnViewStream` without latency-weighted selection or hedging; batch requests (`enabled=false`) use unary adaptive execution. |
-| `proxy.reduceStream.chunkBytes` | `262144` | |
+| `proxy.reduceStream.enabled` | `true` | Streaming Search and Query stay on native `SearchOnViewStream`/`QueryOnViewStream` without latency-weighted selection or hedging; batch requests (`enabled=false`, or [small results](#small-results)) use unary adaptive execution. |
+| `proxy.reduceStream.chunkBytes` | `262144` | Also the size up to which a worker result is [small](#small-results). |
 | `proxy.reduceStream.preAllocFactor` | `1` | |
 
 The previous keys `proxy.queryView.enableReduceStream` and
@@ -128,6 +128,37 @@ Unsupported reranking remains Batch, as does retained-plan requery. Exact gates:
 [Query](../../../internal/views/queryclient/legacy_client.go#L290),
 [QueryScan validation](../../../internal/proxy/dql/query_function_chain.go#L29),
 [Search/Hybrid](../../../internal/proxy/dql/task_search.go#L1678).
+
+### Small Results
+
+A worker builds its complete result before splitting it. If that result fits one
+Chunk, both paths send the same single message and Proxy retains the same bytes,
+so Streaming Reduce saves no memory. It still opens one RPC per worker for every
+Hybrid sub-search, where Batch sends one per worker, and gives up adaptive replica
+selection and hedging. Proxy therefore uses Batch when one worker's complete
+result cannot exceed `chunkBytes` or `quotaAndLimits.limits.maxOutputSize`:
+[limits](../../../internal/proxy/dql/reduce_path.go).
+
+- Rows are at most `nq * topK` for Search (the sum over sub-searches for Hybrid),
+  the limit for Query, the number of keys for an unlimited lookup by primary
+  keys, or the number of states of a global aggregate.
+- A row has the primary key, rerank input fields, and the output fields unless
+  requery reads them later. Each field counts with the largest value that its
+  schema allows: `max_length` for VARCHAR, and `max_capacity` elements of the
+  largest encoding for ARRAY.
+- Everything without such a limit keeps streaming: other unlimited Query, grouped
+  Search, Hybrid and Query, element-level Query, QueryScan computed columns,
+  external collections, autoID VARCHAR keys, and JSON (with dynamic fields),
+  GEOMETRY, TEXT, sparse vector and nested or vector array fields.
+
+The limit must be real, not an estimate, because the paths count
+`maxOutputSize` differently: Batch Search counts each shard before pagination,
+and Batch Query does not count the shards together. Below the limit neither path
+can reject a result. Groups stream because Batch orders equal grouped Hybrid
+candidates by arrival and leaves group values out of the quota. Lowering
+`max_length` or `max_capacity` does not rewrite rows, so a longer old row can still
+reach the quota of Batch. Batch Query also rejects a primary key that two
+vchannels return beyond `LIMIT`, which Streaming Reduce does not read.
 
 ### Limits and Verification
 
@@ -525,8 +556,8 @@ duplicate PKs at or inside `LIMIT` are always rejected regardless of
 outcome does not depend on `chunkBytes`; this intentionally differs from Batch
 `ReduceByPKOperator.selectRowsByPK`, which scans all vchannel rows before
 slicing and therefore also rejects duplicate PKs beyond the requested `LIMIT`
-window. Valid unlimited Query (`Limit == Unlimited`) and per-vchannel shard
-reducers (`NewShardReduceStream`) leave `hasLimit` disabled and read to EOF.
+window. A [small result](#small-results) uses that Batch check. Valid unlimited
+Query (`Limit == Unlimited`) and per-vchannel shard reducers (`NewShardReduceStream`) leave `hasLimit` disabled and read to EOF.
 Iterator semantics add a separate correctness boundary: when
 `ShouldStopWhenDrained(reduceType)` is true and a drained child reported
 `HasMoreResult`, the reducer ends this page rather than skipping that child's
@@ -970,9 +1001,10 @@ Sources: [ParamItems](../../../pkg/util/paramtable/component_param.go#L2824),
 [defaults](../../../configs/milvus.yaml#L528),
 [refresh tests](../../../pkg/util/paramtable/component_param_test.go#L161).
 
-The following matrix describes routing when streaming is enabled. Existing API
-validation remains in force; an unsupported valid shape falls back to Batch,
-whereas an invalid request is not made valid by this feature.
+The following matrix describes routing when streaming is enabled and the result is
+not [small](#small-results). Existing API validation remains in force; an
+unsupported valid shape falls back to Batch, whereas an invalid request is not
+made valid by this feature.
 
 | Category | Request shape | Current path |
 | --- | --- | --- |
