@@ -201,6 +201,14 @@ they can diverge only for a PK whose rows carry strictly decreasing timestamps
 across merge-sorted inputs — a pathological pattern where either representative
 remains a valid PK-deduped result.
 
+**Aggregation does not deduplicate.** `find_first_n` serves queries that return
+rows. Aggregates count every visible row, as `count(*)` alone does: the
+projection below an aggregation takes the rows from the visibility bitmap by
+ascending offset and does not look up primary keys. So `count(*)`, `count(*)`
+next to other aggregates, and the counts of all groups agree, whether a segment
+is growing, PK-sorted or PK-indexed. This holds for row-level bitmaps. An
+element-level query still returns one parent row per key.
+
 ## Replication and upgrades
 
 CDC replicates logical mutations through the existing WAL. Each cluster

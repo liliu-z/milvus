@@ -9,11 +9,14 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <fmt/core.h>
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <map>
 #include <optional>
 #include <numeric>
+#include <random>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -22,6 +25,7 @@
 #include "test_utils/DataGen.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentSealed.h"
+#include "segcore/segment_c.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
 #include "plan/PlanNode.h"
@@ -2462,4 +2466,424 @@ TEST(HashTableRehashTest, TestHashTableRehashMultipleRounds) {
         EXPECT_NE(lookup.hits_[i], nullptr)
             << "Group " << i << " not found after multiple rehashes";
     }
+}
+
+namespace {
+
+enum class PkLayout { Sorted, Indexed, IndexedByBlocks, Plain, Growing };
+
+constexpr int64_t kChunkRows[] = {1, 64, 0, 130, 3, 202};
+constexpr int64_t kSegmentRows = 400;
+
+int64_t
+GroupOfRow(int64_t row) {
+    return row * 7919 % 11;
+}
+
+// The same rows for every way a segment finds rows by primary key. Row r has
+// timestamp r + 1, so a query timestamp of t sees the first t rows.
+template <typename T>
+struct KeyedSegment {
+    SchemaPtr schema = std::make_shared<Schema>();
+    FieldId pk, id, group, value;
+    std::vector<T> keys;
+    std::vector<int64_t> values;
+    std::unique_ptr<SegmentInternalInterface> segment;
+    std::map<T, int64_t> deleted_at;
+
+    // distinct_keys == kSegmentRows gives every row its own key.
+    KeyedSegment(PkLayout layout, int64_t distinct_keys) {
+        constexpr bool is_int = std::is_same_v<T, int64_t>;
+        const auto pk_type = is_int ? DataType::INT64 : DataType::VARCHAR;
+        pk = schema->AddDebugField("pk", pk_type);
+        id = schema->AddDebugField("id", DataType::INT64);
+        group = schema->AddDebugField("group", DataType::INT64);
+        value = schema->AddDebugField("value", DataType::INT64);
+        schema->set_primary_field_id(pk);
+
+        std::vector<int64_t> order(kSegmentRows);
+        for (int64_t row = 0; row < kSegmentRows; ++row) {
+            order[row] = row * distinct_keys / kSegmentRows;
+        }
+        if (layout != PkLayout::Sorted) {
+            std::shuffle(order.begin(), order.end(), std::mt19937_64(7));
+        }
+        std::vector<int64_t> ids(kSegmentRows), groups(kSegmentRows),
+            times(kSegmentRows);
+        for (int64_t row = 0; row < kSegmentRows; ++row) {
+            if constexpr (is_int) {
+                keys.push_back(order[row] * 3 - 500);
+            } else {
+                keys.push_back(fmt::format("key-{:05}", order[row]));
+            }
+            ids[row] = row;
+            groups[row] = GroupOfRow(row);
+            times[row] = row + 1;
+            values.push_back(row * 104729 % 1009 - 500);
+        }
+
+        if (layout == PkLayout::Growing) {
+            auto growing = CreateGrowingSegment(schema, empty_index_meta);
+            auto record = std::make_shared<InsertRecordProto>();
+            record->set_num_rows(kSegmentRows);
+            const auto add = [&](FieldId field, const auto& column) {
+                record->mutable_fields_data()->AddAllocated(
+                    CreateDataArrayFrom(
+                        column.data(), nullptr, kSegmentRows, (*schema)[field])
+                        .release());
+            };
+            add(pk, keys);
+            add(id, ids);
+            add(group, groups);
+            add(value, values);
+            const std::vector<Timestamp> timestamps(times.begin(), times.end());
+            growing->Insert(growing->PreInsert(kSegmentRows),
+                            kSegmentRows,
+                            ids.data(),
+                            timestamps.data(),
+                            record);
+            segment = std::move(growing);
+            return;
+        }
+
+        LoadFieldDataInfo load_info;
+        auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        const auto add = [&]<typename V>(FieldId field,
+                                         DataType type,
+                                         const std::vector<V>& column) {
+            std::vector<FieldDataPtr> chunks;
+            int64_t begin = 0;
+            for (const auto rows : kChunkRows) {
+                // A chunk of fixed-width values takes at least one row.
+                if (rows == 0 && !std::is_same_v<V, std::string>) {
+                    continue;
+                }
+                chunks.push_back(std::make_shared<FieldData<V>>(type, false));
+                chunks.back()->FillFieldData(column.data() + begin, rows);
+                begin += rows;
+            }
+            auto info = PrepareSingleFieldInsertBinlog(
+                1, 2, 3, field.get(), std::move(chunks), cm);
+            load_info.field_infos.merge(info.field_infos);
+        };
+        add(RowFieldID, DataType::INT64, ids);
+        add(TimestampFieldID, DataType::INT64, times);
+        add(pk, pk_type, keys);
+        add(id, DataType::INT64, ids);
+        add(group, DataType::INT64, groups);
+        add(value, DataType::INT64, values);
+
+        auto sealed = CreateSealedSegment(schema,
+                                          empty_index_meta,
+                                          3,
+                                          SegcoreConfig::default_config(),
+                                          layout == PkLayout::Sorted);
+        const auto status = LoadFieldData(sealed.get(), &load_info);
+        AssertInfo(status.error_code == Success, "{}", status.error_msg);
+        AssertInfo(is_int || sealed->num_chunk(pk) == std::ssize(kChunkRows),
+                   "the empty chunk was not kept");
+        if (layout == PkLayout::Indexed ||
+            layout == PkLayout::IndexedByBlocks) {
+            namespace consumer = milvus::test::consumer;
+            Config params;
+            params[index::SCALAR_INDEX_ENGINE_VERSION] =
+                layout == PkLayout::Indexed ? 6 : 7;
+            params["sort_block_rows"] = 1024;
+            auto info = consumer::MakeLoadIndexInfo(
+                consumer::BuildScalarReader<T>(pk,
+                                               pk_type,
+                                               index::ASCENDING_SORT,
+                                               kSegmentRows,
+                                               keys.data(),
+                                               nullptr,
+                                               params),
+                pk_type,
+                pk.get());
+            info.index_params[index::PK_INDEX_TYPE] =
+                index::PK_INDEX_TYPE_STL_SORT;
+            sealed->LoadIndex(info);
+            AssertInfo(dynamic_cast<ChunkedSegmentSealedImpl*>(sealed.get())
+                           ->HasPkIndex(),
+                       "the PK lookup index was not loaded");
+        }
+        segment = std::move(sealed);
+    }
+
+    // Deletes the rows of this row's key that are older than the timestamp.
+    void
+    DeleteKeyOfRow(int64_t row, Timestamp timestamp) {
+        IdArray ids;
+        if constexpr (std::is_same_v<T, int64_t>) {
+            ids.mutable_int_id()->add_data(keys[row]);
+        } else {
+            ids.mutable_str_id()->add_data(keys[row]);
+        }
+        auto status = segment->Delete(1, &ids, &timestamp);
+        AssertInfo(status.ok(), "{}", status.what());
+        deleted_at[keys[row]] = timestamp;
+    }
+
+    bool
+    Visible(int64_t row, int64_t query_timestamp) const {
+        const auto it = deleted_at.find(keys[row]);
+        return row + 1 <= query_timestamp &&
+               (it == deleted_at.end() || it->second > query_timestamp ||
+                it->second <= row + 1);
+    }
+
+    std::unique_ptr<proto::segcore::RetrieveResults>
+    Query(bool grouped,
+          const std::vector<proto::plan::AggregateOp>& ops,
+          int64_t first_id,
+          int64_t query_timestamp) const {
+        proto::plan::PlanNode plan_node;
+        auto* query = plan_node.mutable_query();
+        query->set_limit(kSegmentRows);
+        if (first_id > 0) {
+            auto* range =
+                query->mutable_predicates()->mutable_unary_range_expr();
+            range->mutable_column_info()->set_field_id(id.get());
+            range->mutable_column_info()->set_data_type(proto::schema::Int64);
+            range->set_op(proto::plan::OpType::GreaterEqual);
+            range->mutable_value()->set_int64_val(first_id);
+        }
+        if (grouped) {
+            query->add_group_by_field_ids(group.get());
+        }
+        for (const auto op : ops) {
+            auto* aggregate = query->add_aggregates();
+            aggregate->set_op(op);
+            if (op != proto::plan::count) {
+                aggregate->set_field_id(value.get());
+            }
+        }
+        const auto plan =
+            query::ProtoParser(schema).CreateRetrievePlan(plan_node);
+        return segment->Retrieve(nullptr,
+                                 plan.get(),
+                                 query_timestamp,
+                                 DEFAULT_MAX_OUTPUT_SIZE,
+                                 false);
+    }
+};
+
+// find_first_n returns the last passing row of each key in key order, except
+// that a plain segment returns every passing row.
+template <typename T>
+void
+CheckFindFirstN() {
+    std::vector<std::vector<bool>> selections;
+    std::mt19937_64 rng(11);
+    // A bitset can be shorter than the segment. The rows after it do not pass.
+    for (const int64_t size : {kSegmentRows, int64_t{300}, int64_t{195}}) {
+        for (const int percent : {0, 100, 1, 10, 50, 95}) {
+            auto& passing = selections.emplace_back(size);
+            for (int64_t row = 0; row < size; ++row) {
+                passing[row] = static_cast<int>(rng() % 100) < percent;
+            }
+        }
+    }
+    for (const int64_t row : {int64_t{0}, int64_t{200}, kSegmentRows - 1}) {
+        selections.emplace_back(kSegmentRows)[row] = true;
+    }
+
+    for (const auto layout : {PkLayout::Sorted,
+                              PkLayout::Indexed,
+                              PkLayout::IndexedByBlocks,
+                              PkLayout::Plain,
+                              PkLayout::Growing}) {
+        for (const int64_t distinct_keys : {kSegmentRows, kSegmentRows / 3}) {
+            const KeyedSegment<T> data(layout, distinct_keys);
+            for (const auto& passing : selections) {
+                BitsetType mask(passing.size(), true);
+                std::map<T, std::vector<int64_t>> rows_by_key;
+                for (int64_t row = 0; row < std::ssize(passing); ++row) {
+                    if (passing[row]) {
+                        mask.reset(row);
+                        auto& rows = rows_by_key[data.keys[row]];
+                        if (layout != PkLayout::Plain) {
+                            rows.clear();
+                        }
+                        rows.push_back(row);
+                    }
+                }
+                std::vector<int64_t> expected;
+                for (const auto& [_, rows] : rows_by_key) {
+                    expected.insert(expected.end(), rows.begin(), rows.end());
+                }
+                for (const int64_t limit : {-1, 0, 1, 2, 65, 200}) {
+                    SCOPED_TRACE(
+                        fmt::format("layout {} keys {} bits {} rows {} of {}",
+                                    static_cast<int>(layout),
+                                    distinct_keys,
+                                    passing.size(),
+                                    limit,
+                                    expected.size()));
+                    const auto [rows, more] =
+                        data.segment->find_first_n(limit, mask.view());
+                    const int64_t count =
+                        limit <= 0
+                            ? std::ssize(expected)
+                            : std::min<int64_t>(limit, std::ssize(expected));
+                    EXPECT_EQ(rows,
+                              std::vector(expected.begin(),
+                                          expected.begin() + count));
+                    EXPECT_EQ(more, count < std::ssize(expected));
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+TEST(FindFirstN, MatchesModelForInt64Keys) {
+    CheckFindFirstN<int64_t>();
+}
+
+TEST(FindFirstN, MatchesModelForVarcharKeys) {
+    CheckFindFirstN<std::string>();
+}
+
+namespace {
+
+// Aggregates cover every visible row, whatever the segment does to find rows by
+// primary key.
+template <typename T>
+void
+CheckAggregatesCoverVisibleRows() {
+    using proto::plan::count;
+    using proto::plan::max;
+    using proto::plan::sum;
+    for (const auto layout : {PkLayout::Sorted,
+                              PkLayout::Indexed,
+                              PkLayout::IndexedByBlocks,
+                              PkLayout::Plain,
+                              PkLayout::Growing}) {
+        for (const int64_t distinct_keys : {kSegmentRows, kSegmentRows / 3}) {
+            KeyedSegment<T> data(layout, distinct_keys);
+            for (const bool with_deletes : {false, true}) {
+                if (with_deletes) {
+                    // One delete covers every row of its key, one is older
+                    // than part of them, one is newer than the earlier query.
+                    data.DeleteKeyOfRow(0, kSegmentRows + 1);
+                    data.DeleteKeyOfRow(170, 171);
+                    data.DeleteKeyOfRow(90, 301);
+                }
+                for (const int64_t query_timestamp :
+                     {int64_t{250}, kSegmentRows + 1}) {
+                    for (const int64_t first_id : {int64_t{0},
+                                                   int64_t{150},
+                                                   kSegmentRows - 1,
+                                                   kSegmentRows}) {
+                        SCOPED_TRACE(fmt::format(
+                            "layout {} keys {} deletes {} at {} from row {}",
+                            static_cast<int>(layout),
+                            distinct_keys,
+                            with_deletes,
+                            query_timestamp,
+                            first_id));
+                        // group -> count, sum, max
+                        using Aggregates = std::array<int64_t, 3>;
+                        std::map<int64_t, Aggregates> expected;
+                        Aggregates total{0, 0, INT64_MIN};
+                        for (int64_t row = first_id; row < kSegmentRows;
+                             ++row) {
+                            if (!data.Visible(row, query_timestamp)) {
+                                continue;
+                            }
+                            auto [it, _] = expected.try_emplace(
+                                GroupOfRow(row), Aggregates{0, 0, INT64_MIN});
+                            for (auto* part : {&it->second, &total}) {
+                                (*part)[0] += 1;
+                                (*part)[1] += data.values[row];
+                                (*part)[2] =
+                                    std::max((*part)[2], data.values[row]);
+                            }
+                        }
+
+                        const auto column =
+                            [](const auto& result, int i) -> const auto& {
+                            return result->fields_data(i).scalars().long_data();
+                        };
+                        const auto rows = data.Query(
+                            false, {count}, first_id, query_timestamp);
+                        ASSERT_EQ(rows->fields_data_size(), 1);
+                        EXPECT_EQ(column(rows, 0).data(0), total[0]);
+
+                        const auto global = data.Query(false,
+                                                       {count, sum, max},
+                                                       first_id,
+                                                       query_timestamp);
+                        ASSERT_EQ(global->fields_data_size(), 3);
+                        EXPECT_EQ(column(global, 0).data(0), total[0]);
+                        if (total[0] > 0) {
+                            EXPECT_EQ(column(global, 1).data(0), total[1]);
+                            EXPECT_EQ(column(global, 2).data(0), total[2]);
+                        }
+
+                        const auto grouped = data.Query(
+                            true, {count, sum, max}, first_id, query_timestamp);
+                        std::map<int64_t, Aggregates> actual;
+                        int64_t rows_in_groups = 0;
+                        const int groups = grouped->fields_data_size() == 0
+                                               ? 0
+                                               : column(grouped, 0).data_size();
+                        for (int i = 0; i < groups; ++i) {
+                            actual[column(grouped, 0).data(i)] = {
+                                column(grouped, 1).data(i),
+                                column(grouped, 2).data(i),
+                                column(grouped, 3).data(i)};
+                            rows_in_groups += column(grouped, 1).data(i);
+                        }
+                        EXPECT_EQ(groups, std::ssize(expected));
+                        EXPECT_EQ(actual, expected);
+                        EXPECT_EQ(rows_in_groups, column(rows, 0).data(0));
+                    }
+                }
+            }
+        }
+    }
+}
+
+const plan::ProjectNode*
+FindProjectNode(const plan::PlanNode* node) {
+    while (node != nullptr) {
+        if (auto* project = dynamic_cast<const plan::ProjectNode*>(node)) {
+            return project;
+        }
+        node = node->sources().empty() ? nullptr : node->sources()[0].get();
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+TEST(QueryAggVisibleRows, CountSumAndGroupsAgreeForInt64Keys) {
+    CheckAggregatesCoverVisibleRows<int64_t>();
+}
+
+TEST(QueryAggVisibleRows, CountSumAndGroupsAgreeForVarcharKeys) {
+    CheckAggregatesCoverVisibleRows<std::string>();
+}
+
+// ORDER BY without aggregation returns rows, one per primary key. Their order
+// decides which of them survive a limit among equal sort keys.
+TEST(QueryAggVisibleRows, OrderByKeepsPrimaryKeyOrder) {
+    const KeyedSegment<int64_t> data(PkLayout::Plain, kSegmentRows);
+    proto::plan::PlanNode aggregate;
+    aggregate.mutable_query()->add_group_by_field_ids(data.group.get());
+    auto plan = query::ProtoParser(data.schema).CreateRetrievePlan(aggregate);
+    const auto* project = FindProjectNode(plan->plan_node_->plannodes_.get());
+    ASSERT_NE(project, nullptr);
+    EXPECT_FALSE(project->PkOrdered());
+
+    proto::plan::PlanNode order_by;
+    order_by.mutable_query()->add_order_by_fields()->set_field_id(
+        data.value.get());
+    plan = query::ProtoParser(data.schema).CreateRetrievePlan(order_by);
+    project = FindProjectNode(plan->plan_node_->plannodes_.get());
+    ASSERT_NE(project, nullptr);
+    EXPECT_TRUE(project->PkOrdered());
 }

@@ -24,6 +24,7 @@
 #include "common/EasyAssert.h"
 #include "common/FastMem.h"
 #include "common/FieldData.h"
+#include "common/PassingRows.h"
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
 #include "exec/operator/Operator.h"
@@ -44,8 +45,18 @@ struct SelectedOffsets {
 SelectedOffsets
 SelectOffsets(const TargetBitmapView& raw_data_view,
               QueryContext* query_context,
-              const segcore::SegmentInternalInterface* segment) {
+              const segcore::SegmentInternalInterface* segment,
+              bool pk_ordered) {
     if (!query_context->bitset_is_element_level()) {
+        if (!pk_ordered) {
+            std::vector<int64_t> offsets;
+            offsets.reserve(raw_data_view.size() - raw_data_view.count());
+            VisitPassingRows(raw_data_view, [&](size_t row) {
+                offsets.push_back(row);
+                return true;
+            });
+            return {std::move(offsets), {}};
+        }
         auto result_pair =
             segment->find_first_n(segcore::Unlimited, raw_data_view);
         return {std::move(result_pair.first), {}};
@@ -118,6 +129,7 @@ PhyProjectNode::PhyProjectNode(
                projectNode->id(),
                "Project"),
       fields_to_project_(projectNode->FieldsToProject()),
+      pk_ordered_(projectNode->PkOrdered()),
       query_context_(nullptr),
       op_context_(nullptr) {
     auto exec_context = operator_context_->get_exec_context();
@@ -144,9 +156,7 @@ PhyProjectNode::GetOutput() {
 
     // When no fields need to be projected (e.g., count(*) only), count valid
     // logical rows directly from the bitmap.  For element-level bitmaps this is
-    // the matching element count. find_first deduplicates by PK in growing
-    // segments (OffsetOrderedMap), which would undercount rows with duplicate
-    // PKs.
+    // the matching element count.
     if (fields_to_project_.empty()) {
         auto valid_count =
             static_cast<int64_t>(col_input->size()) - raw_data_view.count();
@@ -159,7 +169,8 @@ PhyProjectNode::GetOutput() {
         return row_vector;
     }
 
-    auto selected = SelectOffsets(raw_data_view, query_context_, segment_);
+    auto selected =
+        SelectOffsets(raw_data_view, query_context_, segment_, pk_ordered_);
     auto& selected_offsets = selected.row_offsets;
     auto& selected_element_indices = selected.element_indices;
     auto selected_count = selected_offsets.size();

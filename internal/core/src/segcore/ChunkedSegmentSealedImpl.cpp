@@ -81,6 +81,7 @@
 #include "common/JsonCastType.h"
 #include "common/LoadInfo.h"
 #include "common/OffsetMapping.h"
+#include "common/PassingRows.h"
 #include "common/QueryInfo.h"
 #include "common/Schema.h"
 #include "common/ScopedTimer.h"
@@ -5968,10 +5969,6 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     }
 
     auto size = bitset.size();
-    std::vector<int64_t> seg_offsets;
-    seg_offsets.reserve(limit > 0 && limit < static_cast<int64_t>(size)
-                            ? limit
-                            : static_cast<int64_t>(size));
 
     // The sorted column's row order IS the PK order. Dedup by PK: only the
     // largest unfiltered offset per PK group is returned, matching pk2offset's
@@ -5985,64 +5982,60 @@ ChunkedSegmentSealedImpl::find_first_n(int64_t limit,
     AssertInfo(pk_column != nullptr, "primary key column not loaded");
     auto all_chunk_pins = pk_column->GetAllChunks(nullptr);
 
+    // The scan visits ascending offsets, so the chunk only moves forward.
+    const auto& rows_until_chunk = pk_column->GetNumRowsUntilChunk();
+    size_t current_chunk = 0;
+    const auto locate = [&](int64_t offset) {
+        while (offset >= rows_until_chunk[current_chunk + 1]) {
+            ++current_chunk;
+            AssertInfo(current_chunk + 1 < rows_until_chunk.size(),
+                       "offset {} is out of range, num_rows: {}",
+                       offset,
+                       rows_until_chunk.back());
+        }
+        return std::pair{current_chunk,
+                         offset - rows_until_chunk[current_chunk]};
+    };
+
     auto collect_latest_per_pk = [&](auto value_at) {
         using Key = decltype(value_at(int64_t{}));
         std::vector<int64_t> offsets;
         offsets.reserve(limit > 0 && limit < static_cast<int64_t>(size)
                             ? limit
                             : static_cast<int64_t>(size));
-        int64_t emitted = 0;
         std::optional<Key> group_key;
-        int64_t group_latest = -1;
-        std::optional<size_t> result = bitset.find_first(false);
-        while (result.has_value()) {
-            const auto offset = static_cast<int64_t>(*result);
+        bool has_more = false;
+        VisitPassingRows(bitset, [&](int64_t offset) {
             const auto key = value_at(offset);
-            if (group_key.has_value() && key == *group_key) {
+            if (group_key == key) {
                 // Same PK: this row supersedes the previous one in the group.
-                group_latest = offset;
-            } else {
-                if (group_latest >= 0) {
-                    if (emitted < limit) {
-                        offsets.push_back(group_latest);
-                        ++emitted;
-                    } else {
-                        // A passing group exists beyond the filled limit.
-                        record_path("sorted", offsets.size());
-                        return std::pair{std::move(offsets), true};
-                    }
-                }
-                group_key = key;
-                group_latest = offset;
+                offsets.back() = offset;
+                return true;
             }
-            result = bitset.find_next(offset, false);
-        }
-        if (group_latest >= 0) {
-            if (emitted < limit) {
-                offsets.push_back(group_latest);
-                ++emitted;
-            } else {
-                record_path("sorted", offsets.size());
-                return std::pair{std::move(offsets), true};
+            if (std::ssize(offsets) >= limit) {
+                // A passing group exists beyond the filled limit.
+                has_more = true;
+                return false;
             }
-        }
+            group_key = key;
+            offsets.push_back(offset);
+            return true;
+        });
         record_path("sorted", offsets.size());
-        return std::pair{std::move(offsets), false};
+        return std::pair{std::move(offsets), has_more};
     };
 
     switch (primary_key_type_) {
         case DataType::INT64:
             return collect_latest_per_pk([&](int64_t offset) {
-                auto [cid, off_in_chunk] =
-                    pk_column->GetChunkIDByOffset(offset);
+                auto [cid, off_in_chunk] = locate(offset);
                 auto src = reinterpret_cast<const int64_t*>(
                     all_chunk_pins[cid].get()->RawData());
                 return src[off_in_chunk];
             });
         case DataType::VARCHAR:
             return collect_latest_per_pk([&](int64_t offset) {
-                auto [cid, off_in_chunk] =
-                    pk_column->GetChunkIDByOffset(offset);
+                auto [cid, off_in_chunk] = locate(offset);
                 auto string_chunk =
                     static_cast<StringChunk*>(all_chunk_pins[cid].get());
                 return string_chunk->operator[](off_in_chunk);
