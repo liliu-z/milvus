@@ -41,7 +41,7 @@ import (
 func (t *Search) exportSearchResultsAsArrow(
 	results []*segments.SearchResult,
 	plan *segcore.SearchPlan,
-	inputPlan *chain.DataFrameInputPlan,
+	l0 *preparedL0Rerank,
 ) (segDFs []*chain.DataFrame, retErr error) {
 	segDFs = make([]*chain.DataFrame, len(results))
 	defer func() {
@@ -54,13 +54,23 @@ func (t *Search) exportSearchResultsAsArrow(
 		}
 	}()
 
-	inputPlanBlob, err := segcore.MarshalFunctionChainInputPlan(inputPlan)
-	if err != nil {
-		return nil, err
+	export := segcore.ExportSearchResultSystemColumns
+	var inputPlan *chain.DataFrameInputPlan
+	if l0 != nil {
+		// L0 functions such as boost and xgboost pass the exported arrays back to
+		// C, so these arrays must not live in Go memory.
+		inputPlan = l0.inputPlan
+		inputPlanBlob, err := segcore.MarshalFunctionChainInputPlan(inputPlan)
+		if err != nil {
+			return nil, err
+		}
+		export = func(ctx context.Context, result *segments.SearchResult, plan *segcore.SearchPlan) (arrow.Record, []int64, error) {
+			return segcore.ExportSearchResultAsArrowRecordBatchWithInputPlan(ctx, result, plan, inputPlanBlob)
+		}
 	}
 
 	exportOne := func(ctx context.Context, idx int, result *segments.SearchResult) error {
-		record, chunkSizes, err := segcore.ExportSearchResultAsArrowRecordBatchWithInputPlan(ctx, result, plan, inputPlanBlob)
+		record, chunkSizes, err := export(ctx, result, plan)
 		if err != nil {
 			mlog.Warn(ctx, "failed to export search result as Arrow", mlog.Err(err))
 			return err

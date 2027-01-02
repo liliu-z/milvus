@@ -25,6 +25,7 @@ import "C"
 
 import (
 	"context"
+	"sync"
 	"unsafe"
 )
 
@@ -32,9 +33,10 @@ import (
 // It monitors context cancellation and propagates it to the C layer, ensuring
 // proper cleanup to prevent use-after-free issues.
 type CancellationGuard struct {
-	source C.CLoadCancellationSource
-	stop   func() bool
-	done   chan struct{} // closed after the cancellation has reached the C layer
+	source    C.CLoadCancellationSource
+	stop      func() bool
+	done      chan struct{} // closed after the cancellation has reached the C layer
+	closeOnce sync.Once
 }
 
 // NewCancellationGuard creates a new CancellationGuard that monitors the provided
@@ -47,9 +49,17 @@ func NewCancellationGuard(ctx context.Context) *CancellationGuard {
 	}
 	guard.stop = context.AfterFunc(ctx, func() {
 		defer close(guard.done)
-		C.CancelLoadCancellationSource(guard.source)
+		guard.cancelSource()
 	})
 	return guard
+}
+
+func (g *CancellationGuard) cancelSource() {
+	C.CancelLoadCancellationSource(g.source)
+}
+
+func (g *CancellationGuard) releaseSource() {
+	C.ReleaseLoadCancellationSource(g.source)
 }
 
 // Source returns the underlying C cancellation source handle.
@@ -57,12 +67,15 @@ func (g *CancellationGuard) Source() unsafe.Pointer {
 	return unsafe.Pointer(g.source)
 }
 
-// Close releases the cancellation guard resources. Call it exactly once.
+// Close releases the cancellation guard resources. Calls after the first one
+// do nothing.
 // It waits for a cancellation that has already started before releasing the
 // C resources, preventing use-after-free.
 func (g *CancellationGuard) Close() {
-	if !g.stop() {
-		<-g.done
-	}
-	C.ReleaseLoadCancellationSource(g.source)
+	g.closeOnce.Do(func() {
+		if !g.stop() {
+			<-g.done
+		}
+		g.releaseSource()
+	})
 }

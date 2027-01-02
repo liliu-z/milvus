@@ -1347,9 +1347,10 @@ GetSearchResultLayout(CSearchResult c_search_result,
             return milvus::SuccessCStatus();
         }
         const auto rows = result->seg_offsets_.size();
-        auto pk_type = result->pk_type_;
+        milvus::DataType pk_type;
         if (rows == 0) {
-            // No key was read. Keep the column type declared by the schema.
+            // No key was read, so pk_type_ may not be set. Keep the column type
+            // declared by the schema.
             auto pk_field_id = plan->schema_->get_primary_field_id();
             pk_type = pk_field_id.has_value()
                           ? plan->schema_->GetFieldType(*pk_field_id)
@@ -1369,6 +1370,7 @@ GetSearchResultLayout(CSearchResult c_search_result,
                        rows,
                        result->primary_keys_.size(),
                        result->distances_.size());
+            pk_type = result->pk_type_;
         }
         int64_t id_data_bytes = -1;
         if (pk_type != milvus::DataType::INT64) {

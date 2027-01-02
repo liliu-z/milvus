@@ -674,7 +674,7 @@ L0 retains its segment-local behavior and accepts only `map`; ordinary temporary
 
 ### L0 input materialization
 
-After `PrepareSearchResultsForExport`, `exportSearchResultsAsArrow` calls the unified `ExportSearchResultAsArrowRecordBatchWithInputPlan` for each segment. It exports system columns, optional group-by/element columns, and any planned scalar/path inputs as one RecordBatch with per-NQ row counts. An empty input plan exports only system/reduction columns and skips projection; the former FieldID-based Go/C entry point has been removed.
+After `PrepareSearchResultsForExport`, `exportSearchResultsAsArrow` calls the unified `ExportSearchResultAsArrowRecordBatchWithInputPlan` for each segment. It exports system columns, optional group-by/element columns, and any planned scalar/path inputs as one RecordBatch with per-NQ row counts. An empty input plan exports only system/reduction columns and skips projection; the former FieldID-based Go/C entry point has been removed. A search without an L0 chain calls `ExportSearchResultSystemColumns` instead, which copies the same system columns into Go memory. L0 functions pass the exported arrays back to C, so searches with an L0 chain must not use it.
 
 Before returning the segment DataFrames, `exportSearchResultsAsArrow` validates each planned column and checks schema consistency across segments. Typed empty and all-null path columns follow the same schema, without runtime type promotion or cast/rebuild. Parallel export failure releases completed DataFrames; callers release successful results after use. L0 then executes per segment before cross-segment reduction.
 

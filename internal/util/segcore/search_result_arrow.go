@@ -198,6 +198,33 @@ func copySearchResultColumns(result *SearchResult, plan *SearchPlan) (arrow.Reco
 	return array.NewRecord(schema, columns, int64(rows)), chunkSizes, nil
 }
 
+func validateSearchResultExport(ctx context.Context, result *SearchResult, plan *SearchPlan) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if result == nil {
+		return merr.WrapErrParameterInvalidMsg("nil search result")
+	}
+	if plan == nil || plan.cSearchPlan == nil {
+		return merr.WrapErrParameterInvalidMsg("nil search plan")
+	}
+	return nil
+}
+
+// ExportSearchResultSystemColumns exports the same record as
+// ExportSearchResultAsArrowRecordBatchWithInputPlan without an input plan, but
+// its arrays may live in Go memory. Only Go code may read them: passing them to
+// C, for example with cdata.ExportArrowArray, would store Go pointers in C memory.
+func ExportSearchResultSystemColumns(ctx context.Context, result *SearchResult, plan *SearchPlan) (arrow.Record, []int64, error) {
+	if err := validateSearchResultExport(ctx, result, plan); err != nil {
+		return nil, nil, err
+	}
+	if record, chunkSizes, err := copySearchResultColumns(result, plan); err != nil || record != nil {
+		return record, chunkSizes, err
+	}
+	return ExportSearchResultAsArrowRecordBatchWithInputPlan(ctx, result, plan, nil)
+}
+
 // ExportSearchResultAsArrowRecordBatchWithInputPlan exports system columns and
 // the logical scalar/JSON-path columns declared by the serialized input plan.
 // An empty input plan exports only system columns. The returned chunk sizes are
@@ -209,21 +236,13 @@ func ExportSearchResultAsArrowRecordBatchWithInputPlan(
 	plan *SearchPlan,
 	inputPlanBlob []byte,
 ) (arrow.Record, []int64, error) {
-	if err := ctx.Err(); err != nil {
+	if err := validateSearchResultExport(ctx, result, plan); err != nil {
 		return nil, nil, err
-	}
-	if result == nil {
-		return nil, nil, merr.WrapErrParameterInvalidMsg("nil search result")
-	}
-	if plan == nil || plan.cSearchPlan == nil {
-		return nil, nil, merr.WrapErrParameterInvalidMsg("nil search plan")
 	}
 
 	var inputPlanPtr unsafe.Pointer
 	if len(inputPlanBlob) > 0 {
 		inputPlanPtr = unsafe.Pointer(&inputPlanBlob[0])
-	} else if record, chunkSizes, err := copySearchResultColumns(result, plan); err != nil || record != nil {
-		return record, chunkSizes, err
 	}
 
 	var cSchema C.struct_ArrowSchema
