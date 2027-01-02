@@ -402,6 +402,38 @@ CopyTakenValues(const ColumnInterface::TakeResult& take,
             return;
         }
     }
+    if constexpr (std::is_same_v<T, std::string_view>) {
+        // A string takes two such reads, its offsets and then its bytes. Locate
+        // a block of strings and request their bytes before copying any.
+        if (const auto gather = take.GetStringGather()) {
+            constexpr int64_t kBlockRows = 32;
+            std::array<std::string_view, kBlockRows> values;
+            std::array<bool, kBlockRows> valid;
+            const auto size = items.Size();
+            for (int64_t begin = 0; begin < size; begin += kBlockRows) {
+                const auto count = std::min(kBlockRows, size - begin);
+                for (int64_t i = 0; i < count; ++i) {
+                    const auto& cell =
+                        gather->cells[gather->cell_indices[begin + i]];
+                    const auto row = gather->cell_offsets[begin + i];
+                    valid[i] = !cell.validity || cell.validity[row];
+                    if (valid[i]) {
+                        const auto start = cell.string_offsets[row];
+                        values[i] = {cell.values + start,
+                                     cell.string_offsets[row + 1] - start};
+                        __builtin_prefetch(values[i].data());
+                    }
+                }
+                for (int64_t i = 0; i < count; ++i) {
+                    set_validity(begin + i, valid[i]);
+                    if (valid[i]) {
+                        copy_value(begin + i, values[i]);
+                    }
+                }
+            }
+            return;
+        }
+    }
     for (int64_t i = 0; i < items.Size(); ++i) {
         const auto item = items[i];
         set_validity(i, item.is_valid);

@@ -290,14 +290,17 @@ struct TakeBatch {
     int64_t size = 0;
 };
 
-// Addresses of every value of a fixed-width request, for a caller that copies
-// them all in one loop. The value at position i starts at
-// cells[cell_indices[i]].values + cell_offsets[i] * (width of the value), may be
-// unaligned, and must not be read when the Cell's validity marks row
-// cell_offsets[i] as null. The addresses belong to the TakeResult.
-struct FixedWidthGather {
+// Addresses of every requested value, for a caller that copies them all in one
+// loop. The value at position i is row cell_offsets[i] of
+// cells[cell_indices[i]], and must not be read when the Cell's validity marks
+// that row as null. The addresses belong to the TakeResult.
+struct TakeGather {
     struct Cell {
+        // Row r starts at values + r * (width of the value), or for strings
+        // spans string_offsets[r] to string_offsets[r + 1]. Fixed-width values
+        // may be unaligned.
         const char* values = nullptr;
+        const uint32_t* string_offsets = nullptr;
         // Empty when every row of the Cell is valid.
         ValidityView validity;
     };
@@ -358,10 +361,15 @@ class TakeResult {
     }
 
     // Set only when all requested Cells are already pinned, hold plain
-    // value_width-byte values, and no candidate mask or data filter applies.
-    // Otherwise callers read item by item through Access().
-    virtual std::optional<FixedWidthGather>
+    // value_width-byte values or plain strings, and no candidate mask or data
+    // filter applies. Otherwise callers read item by item through Access().
+    virtual std::optional<TakeGather>
     GetFixedWidthGather(size_t value_width) const {
+        return std::nullopt;
+    }
+
+    virtual std::optional<TakeGather>
+    GetStringGather() const {
         return std::nullopt;
     }
 

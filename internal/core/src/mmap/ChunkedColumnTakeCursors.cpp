@@ -420,31 +420,36 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
         return data_type_;
     }
 
-    std::optional<FixedWidthGather>
+    std::optional<TakeGather>
     GetFixedWidthGather(size_t value_width) const override {
-        if constexpr (HasCandidateMask || PinPolicy != TakePinPolicy::Batch) {
+        if (!IsFixedWidthTargetType(target_type_)) {
             return std::nullopt;
-        } else {
-            if (filter_ != nullptr || !IsFixedWidthTargetType(target_type_)) {
-                return std::nullopt;
-            }
-            FixedWidthGather gather;
-            gather.cells.reserve(batch_->cells.size());
-            for (const auto& cell : batch_->cells) {
-                const auto* chunk =
-                    dynamic_cast<const FixedWidthChunk*>(cell.chunk);
-                if (chunk == nullptr ||
-                    chunk->Span().element_sizeof() != value_width) {
-                    return std::nullopt;
-                }
-                gather.cells.push_back(
-                    {chunk->Data(),
-                     nullable_ ? chunk->Validity() : ValidityView{}});
-            }
-            gather.cell_indices = batch_->cell_indices.data();
-            gather.cell_offsets = batch_->cell_offsets.data();
-            return gather;
         }
+        return Gather([&](Chunk* cell, TakeGather::Cell& out) {
+            auto* chunk = dynamic_cast<FixedWidthChunk*>(cell);
+            if (chunk == nullptr ||
+                chunk->Span().element_sizeof() != value_width) {
+                return false;
+            }
+            out.values = chunk->Data();
+            return true;
+        });
+    }
+
+    std::optional<TakeGather>
+    GetStringGather() const override {
+        if (target_type_ != TargetType::StringView) {
+            return std::nullopt;
+        }
+        return Gather([](Chunk* cell, TakeGather::Cell& out) {
+            auto* chunk = dynamic_cast<StringChunk*>(cell);
+            if (chunk == nullptr) {
+                return false;
+            }
+            out.values = chunk->RawData();
+            out.string_offsets = chunk->Offsets();
+            return true;
+        });
     }
 
     std::vector<int64_t>
@@ -877,6 +882,34 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
     }
 
  private:
+    // set_values points a gather Cell at the values of one pinned chunk, or
+    // returns false when the chunk does not store them plainly.
+    template <typename SetValues>
+    std::optional<TakeGather>
+    Gather(SetValues&& set_values) const {
+        if constexpr (HasCandidateMask || PinPolicy != TakePinPolicy::Batch) {
+            return std::nullopt;
+        } else {
+            if (filter_ != nullptr) {
+                return std::nullopt;
+            }
+            TakeGather gather;
+            gather.cells.reserve(batch_->cells.size());
+            for (const auto& cell : batch_->cells) {
+                auto& out = gather.cells.emplace_back();
+                if (!set_values(cell.chunk, out)) {
+                    return std::nullopt;
+                }
+                if (nullable_) {
+                    out.validity = cell.chunk->Validity();
+                }
+            }
+            gather.cell_indices = batch_->cell_indices.data();
+            gather.cell_offsets = batch_->cell_offsets.data();
+            return gather;
+        }
+    }
+
     bool
     PrepareValue(int64_t index, TakeItemState& state) const {
         if constexpr (!HasCandidateMask) {

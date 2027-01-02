@@ -294,4 +294,8 @@ TEST(ChunkedSegmentSealedSubscriptTest, FixedWidthRowsMatchLoadedRows) {
     CheckSubscript<double>(DataType::DOUBLE);
 }
 
+TEST(ChunkedSegmentSealedSubscriptTest, StringRowsMatchLoadedRows) {
+    CheckSubscript<std::string>(DataType::VARCHAR);
+}
+
 }  // namespace milvus::segcore
