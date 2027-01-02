@@ -1598,6 +1598,24 @@ func TestMirrorAndHedgeCompeteForOneExtraAttempt(t *testing.T) {
 	}
 }
 
+func TestSearchWorkersSharePayloadUnlessMirrored(t *testing.T) {
+	plan := &viewpb.QueryPlan{Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}}
+	for _, mirrored := range []bool{false, true} {
+		ctx := t.Context()
+		if mirrored {
+			ctx = context.WithValue(ctx, mirrorRaceKey{}, true)
+		}
+		req := &internalpb.SearchRequest{PlaceholderGroup: []byte("vectors"), MvccTimestamp: 1}
+		qn := searchRequestForNode(ctx, req, plan, qviews.NewQueryNode(1))
+		sn := searchRequestForNode(ctx, req, plan, qviews.NewStreamingNodeFromVChannel("p_1v0"))
+		require.Equal(t, []uint64{1, 90, 100}, []uint64{req.MvccTimestamp, qn.MvccTimestamp, sn.MvccTimestamp})
+		for _, worker := range []*internalpb.SearchRequest{qn, sn} {
+			require.Equal(t, req.PlaceholderGroup, worker.PlaceholderGroup)
+			require.Equal(t, mirrored, &req.PlaceholderGroup[0] != &worker.PlaceholderGroup[0])
+		}
+	}
+}
+
 func TestMirrorSearchKeepsFilterResultsWithWinner(t *testing.T) {
 	enableTwoStageSearch(t)
 	planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {

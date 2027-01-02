@@ -1121,9 +1121,9 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries. Retained-plan requery stays on Batch.
 	// Percentile also needs Batch in the first round to retain its per-shard summaries and plans.
-	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.RequiresSelection(t.Aggregates) &&
-		paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
+	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.RequiresSelection(t.Aggregates) &&
+		paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool() && !t.resultFitsOneChunk(reduceStreamChunkBytes)
 	t.preAllocFactor = paramtable.Get().ProxyCfg.ReduceStreamPreAllocFactor.GetAsFloat()
 	request := &queryclient.LegacyQueryRequest{
 		Req: t.RetrieveRequest, Plans: t.queryViewPlans, Schema: t.schema.CollectionSchema,

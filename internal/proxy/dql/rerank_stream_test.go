@@ -46,6 +46,7 @@ import (
 )
 
 func TestRerankStreamingMatchesBatch(t *testing.T) {
+	streamSmallResults(t)
 	for _, tc := range []struct {
 		name          string
 		dynamic       bool
@@ -263,7 +264,7 @@ func TestRerankStreamingMatchesBatch(t *testing.T) {
 						require.NoError(t, task.executeByQueryView(ctx))
 						require.Equal(t, newSearchScoreInfo(metric, len(tc.workerStages) > 0), task.reducedScoreInfo)
 						require.True(t, legacy.lastSearchRequest.AllowStreaming)
-						require.Empty(t, task.resultBuf.Collect())
+						require.Empty(t, task.resultBuf)
 						for _, leaf := range leaves {
 							require.Equal(t, 1, leaf.closeCalls)
 						}

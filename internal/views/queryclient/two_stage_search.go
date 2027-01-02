@@ -207,18 +207,10 @@ func (s *shardViewQueryClient) filterSearch(ctx context.Context, plan *viewpb.Qu
 		}
 	}
 	stage.filters = make(map[int64]*internalpb.SearchResults, len(nodes))
-	// A mirrored worker must not mutate payloads borrowed by the other
-	// branch or by a subsequent ANN round.
-	copyRequest := shallowcopy.Message[*internalpb.SearchRequest]
-	if ctx.Value(mirrorRaceKey{}) != nil {
-		copyRequest = proto.CloneOf[*internalpb.SearchRequest]
-	}
 	var mu sync.Mutex
 	err := s.fanOutToWorkNodes(ctx, nodes, plan, shardID, func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
-		workerReq := copyRequest(req)
-		workerReq.MvccTimestamp = legacyMVCCForNode(plan.GetMvcc(), node)
 		response, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
-			LegacyReq: workerReq,
+			LegacyReq: searchRequestForNode(ctx, req, plan, node),
 			ShardId:   shardID.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
 			SegmentSelection: selections[node.(qviews.QueryNode).ID],
 			ExecutionOptions: &viewpb.SearchExecutionOptions{FilterOnly: true, EnableExprCache: true},

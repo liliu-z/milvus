@@ -188,7 +188,7 @@ func TestSearchAggregationStreamingMatchesBatch(t *testing.T) {
 					legacy.searchResult = &queryclient.LegacySearchResult{Stream: stream}
 					require.NoError(t, task.executeByQueryView(ctx))
 					require.Equal(t, 1, legacy.searchCalled)
-					require.Empty(t, task.resultBuf.Collect(), "streamed candidates must not enter Batch reduction")
+					require.Empty(t, task.resultBuf, "streamed candidates must not enter Batch reduction")
 					candidates, err := reduceResults(ctx, batchShards, task.GetNq(), task.GetTopk(), 0,
 						metric, schemapb.DataType_Int64, task.queryInfos[0], false, true, 1, nil, false)
 					require.NoError(t, err)
@@ -267,7 +267,7 @@ func TestSearchAggregationStreamingFailures(t *testing.T) {
 			}
 			require.Equal(t, 1, legacy.searchCalled)
 			require.Equal(t, 1, stream.closeCalls)
-			require.Empty(t, task.resultBuf.Collect())
+			require.Empty(t, task.resultBuf)
 		})
 	}
 }

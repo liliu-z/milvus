@@ -18,7 +18,6 @@ package segments
 
 import (
 	"context"
-	"math"
 
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
@@ -240,8 +239,8 @@ func ColdReadFeatureBit(scannedRemoteBytes int64) uint64 {
 
 func SelectSearchResultData(dataArray []*schemapb.SearchResultData, resultOffsets [][]int64, offsets []int64, qi int64) int {
 	var (
-		sel                 = -1
-		maxDistance         = -float32(math.MaxFloat32)
+		sel           = -1
+		maxDistance   float32
 		resultDataIdx int64 = -1
 	)
 	for i, offset := range offsets { // query num, the number of ways to merge
@@ -252,22 +251,13 @@ func SelectSearchResultData(dataArray []*schemapb.SearchResultData, resultOffset
 		idx := resultOffsets[i][qi] + offset
 		distance := dataArray[i].Scores[idx]
 
-		if distance > maxDistance {
+		// The first candidate wins whatever its score is. Returning -1 while rows
+		// remain, such as a row with score -MaxFloat32, would end the merge early.
+		if sel == -1 || distance > maxDistance ||
+			(distance == maxDistance && typeutil.CompareSearchResultTieKey(dataArray[i], idx, dataArray[sel], resultDataIdx)) {
 			sel = i
 			maxDistance = distance
 			resultDataIdx = idx
-		} else if distance == maxDistance {
-			if sel == -1 {
-				// A bad case happens where knowhere returns distance == +/-maxFloat32
-				// by mistake.
-				mlog.Warn(context.TODO(), "a bad distance is found, something is wrong here!", mlog.Float32("score", distance))
-			} else if typeutil.CompareSearchResultTieKey(
-				dataArray[i], idx,
-				dataArray[sel], resultDataIdx) {
-				sel = i
-				maxDistance = distance
-				resultDataIdx = idx
-			}
 		}
 	}
 	return sel

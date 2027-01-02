@@ -369,6 +369,14 @@ var (
 	_ queryreducestream.ReduceStream  = (*fakeLegacyQueryStream)(nil)
 )
 
+// streamSmallResults keeps results that fit one Chunk on Streaming Reduce.
+func streamSmallResults(t *testing.T) {
+	t.Helper()
+	params, item := paramtable.Get(), &paramtable.Get().ProxyCfg.ReduceStreamChunkBytes
+	require.NoError(t, params.Save(item.Key, "1"))
+	t.Cleanup(func() { require.NoError(t, params.Reset(item.Key)) })
+}
+
 func newQueryViewSearchTask(t *testing.T, legacy queryclient.LegacyClient, topK int64) *SearchTask {
 	t.Helper()
 	params := paramtable.Get()
@@ -386,7 +394,6 @@ func newQueryViewSearchTask(t *testing.T, legacy queryclient.LegacyClient, topK 
 			IsIterator:   true,
 		},
 		request:         &milvuspb.SearchRequest{DbName: "default"},
-		resultBuf:       typeutil.NewConcurrentSet[*internalpb.SearchResults](),
 		viewQueryClient: &fakeLegacyViewQueryClient{legacy: legacy},
 	}
 }
@@ -621,10 +628,9 @@ func TestSearchTaskExecuteUsesQueryViewLegacyClient(t *testing.T) {
 	require.Nil(t, task.reducedResult)
 
 	var sourceIDs []int64
-	task.resultBuf.Range(func(result *internalpb.SearchResults) bool {
+	for _, result := range task.resultBuf {
 		sourceIDs = append(sourceIDs, result.GetBase().GetSourceID())
-		return true
-	})
+	}
 	require.ElementsMatch(t, []int64{202}, sourceIDs)
 }
 
@@ -661,7 +667,7 @@ func TestSearchTaskExecuteConsumesReduceStream(t *testing.T) {
 
 	require.NoError(t, task.Execute(context.Background()))
 	require.Equal(t, 1, stream.closeCalls)
-	require.Empty(t, task.resultBuf.Collect())
+	require.Empty(t, task.resultBuf)
 	require.Equal(t, []int64{10}, task.reducedResult.GetResults().GetIds().GetIntId().GetData())
 	require.Equal(t, map[string]uint64{"replacement": 1}, task.queryChannelsTs)
 }
@@ -1145,6 +1151,7 @@ func TestQueryAndSearchStreamCloseOnlyError(t *testing.T) {
 }
 
 func TestQueryTaskGlobalAggregationBatchParity(t *testing.T) {
+	streamSmallResults(t)
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64, Nullable: true},

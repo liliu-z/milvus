@@ -2,6 +2,7 @@ package segments
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -65,6 +66,33 @@ func (suite *SearchReduceSuite) TestResult_ReduceSearchResultData() {
 		suite.Nil(err)
 		suite.ElementsMatch([]int64{1, 5, 2, 3}, res.Ids.GetIntId().Data)
 	})
+}
+
+// A row keeps its place whatever its score is, including an overflowed distance.
+func (suite *SearchReduceSuite) TestReduceKeepsLowestScores() {
+	lowest := float32(-math.MaxFloat32)
+	negInf := float32(math.Inf(-1))
+	groupValues := func(fieldID int64, values ...int64) *schemapb.FieldData {
+		return &schemapb.FieldData{FieldId: fieldID, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{
+			Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}}},
+		}}
+	}
+	for name, groupByFieldIDs := range map[string][]int64{"plain": nil, "group by": {101}, "multiple group by": {101, 102}} {
+		suite.Run(name, func() {
+			first := mock_segcore.GenSearchResultData(1, 4, []int64{1, 3}, []float32{1, lowest}, []int64{2})
+			second := mock_segcore.GenSearchResultData(1, 4, []int64{2, 4}, []float32{lowest, negInf}, []int64{2})
+			for _, fieldID := range groupByFieldIDs {
+				first.GroupByFieldValues = append(first.GroupByFieldValues, groupValues(fieldID, 1, 3))
+				second.GroupByFieldValues = append(second.GroupByFieldValues, groupValues(fieldID, 2, 4))
+			}
+			info := reduce.NewReduceSearchResultInfo(1, 4).WithGroupSize(1).WithGroupByFieldIds(groupByFieldIDs)
+			result, err := InitSearchReducer(info).ReduceSearchResultData(context.TODO(), []*schemapb.SearchResultData{first, second}, info)
+			suite.Require().NoError(err)
+			suite.Equal([]int64{1, 2, 3, 4}, result.GetIds().GetIntId().GetData())
+			suite.Equal([]float32{1, lowest, lowest, negInf}, result.GetScores())
+			suite.Equal([]int64{4}, result.GetTopks())
+		})
+	}
 }
 
 func (suite *SearchReduceSuite) TestCommonReduceEmptySearchResultDataPreservesNQ() {

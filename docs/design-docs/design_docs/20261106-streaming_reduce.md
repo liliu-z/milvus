@@ -13,7 +13,7 @@ Batch fan-in retains complete child results before reduction. Replace that
 collection step with request-scoped `ReduceStream` composition to reduce retained
 input and avoid receiving unused result tails. Reuse the QueryView execution
 introduced by [PR #52977](https://github.com/milvus-io/milvus/pull/52977).
-Keep Batch reduction as the disabled/unsupported fallback (where adaptive replica selection and hedging apply). Supported Search and Query requests stay on native Streaming Reduce (`SearchOnViewStream`/`QueryOnViewStream`) without latency-weighted selection or hedging; connecting QueryView streaming paths to latency-weighted selection and hedging is a separate follow-up. Streaming segment execution and
+Keep Batch reduction for small results and as the disabled/unsupported fallback (where adaptive replica selection and hedging apply). Other supported Search and Query requests stay on native Streaming Reduce (`SearchOnViewStream`/`QueryOnViewStream`) without latency-weighted selection or hedging; connecting QueryView streaming paths to latency-weighted selection and hedging is a separate follow-up. Streaming segment execution and
 cross-request iterator sessions are outside this change.
 
 ### Data Flow
@@ -98,8 +98,8 @@ not resume from a partial position. See [Search](../../../internal/proxy/dql/tas
 
 | Server YAML key | Default | Notes |
 | --- | --- | --- |
-| `proxy.reduceStream.enabled` | `true` | Streaming Search and Query stay on native `SearchOnViewStream`/`QueryOnViewStream` without latency-weighted selection or hedging; batch requests (`enabled=false`) use unary adaptive execution. |
-| `proxy.reduceStream.chunkBytes` | `262144` | |
+| `proxy.reduceStream.enabled` | `true` | Streaming Search and Query stay on native `SearchOnViewStream`/`QueryOnViewStream` without latency-weighted selection or hedging; batch requests (`enabled=false`, or [small results](#small-results)) use unary adaptive execution. |
+| `proxy.reduceStream.chunkBytes` | `262144` | Also the size up to which a worker result is [small](#small-results). |
 | `proxy.reduceStream.preAllocFactor` | `1` | |
 
 The previous keys `proxy.queryView.enableReduceStream` and
@@ -128,6 +128,52 @@ Unsupported reranking remains Batch, as does retained-plan requery. Exact gates:
 [Query](../../../internal/views/queryclient/legacy_client.go#L290),
 [QueryScan validation](../../../internal/proxy/dql/query_function_chain.go#L29),
 [Search/Hybrid](../../../internal/proxy/dql/task_search.go#L1678).
+
+### Small Results
+
+A worker builds its complete result before splitting it. If that result fits one
+Chunk, both paths send the same single message and Proxy retains the same bytes,
+so Streaming Reduce saves no memory. It still pays for a stream per worker and
+gives up adaptive replica selection and hedging. Proxy therefore uses Batch for an
+ordinary Search or a Query when one worker's complete result cannot exceed
+`chunkBytes` or `quotaAndLimits.limits.maxOutputSize`:
+[limits](../../../internal/proxy/dql/reduce_path.go).
+
+- Rows are at most `nq * topK` for Search, the limit for Query, the number of keys
+  for an unlimited lookup by primary keys, or the number of states of a global
+  aggregate.
+- A row has the columns that the plan returns: the primary key, rerank inputs,
+  sort keys, the `calc_distance` vector, and the output fields unless requery
+  reads them later. Each must have a fixed width: a number, a Boolean, a timestamp
+  or a dense vector.
+- Everything else keeps streaming: VARCHAR (also as primary key), ARRAY, JSON (with
+  dynamic fields), GEOMETRY, TEXT, sparse vector and vector array columns, grouped
+  Search and Query, other unlimited Query, element-level Query, QueryScan computed
+  columns and external collections.
+- Query iterators always stream. Their Batch reduction stops when a shard drains, so
+  it can miss a primary key in the page that another vchannel also returned.
+- Hybrid always streams. Batch sends, returns and requeries all its sub-searches in
+  one message per worker, which the limits above do not cover.
+
+The limit must be real, not an estimate, because the paths count
+`maxOutputSize` differently: Batch Search counts each shard before pagination,
+and Batch Query does not count the shards together. Below the limit neither path
+can reject a result. `max_length` and `max_capacity` are not such limits. They
+can be lowered while longer rows stay readable, and the schema version does not
+always tell: releases before 2.6.6 lowered `max_length` without a new version, and a
+collection restored from a snapshot or a backup starts at version 0 with the
+source rows. Groups stream because Batch leaves group values out of the quota.
+
+These requests run exactly as with `proxy.reduceStream.enabled=false`: a failed
+shard gets 3 attempts, or one per replica if there are more, while Streaming Reduce
+can also repeat the whole request up to 3 times after a worker failure. The smaller
+budget is deliberate, because it needs no second retry mechanism on the Batch path.
+
+Two results differ from Streaming Reduce. Batch Query rejects a primary key that two
+vchannels return beyond `LIMIT`, which Streaming Reduce does not read. An empty page
+of Batch Search has a typed empty ID list or, if no worker returned result data, no
+ID list and the status reason `search result is empty`; Streaming Reduce returns an
+untyped ID list.
 
 ### Limits and Verification
 
@@ -525,8 +571,8 @@ duplicate PKs at or inside `LIMIT` are always rejected regardless of
 outcome does not depend on `chunkBytes`; this intentionally differs from Batch
 `ReduceByPKOperator.selectRowsByPK`, which scans all vchannel rows before
 slicing and therefore also rejects duplicate PKs beyond the requested `LIMIT`
-window. Valid unlimited Query (`Limit == Unlimited`) and per-vchannel shard
-reducers (`NewShardReduceStream`) leave `hasLimit` disabled and read to EOF.
+window. A [small result](#small-results) uses that Batch check. Valid unlimited
+Query (`Limit == Unlimited`) and per-vchannel shard reducers (`NewShardReduceStream`) leave `hasLimit` disabled and read to EOF.
 Iterator semantics add a separate correctness boundary: when
 `ShouldStopWhenDrained(reduceType)` is true and a drained child reported
 `HasMoreResult`, the reducer ends this page rather than skipping that child's
@@ -970,9 +1016,10 @@ Sources: [ParamItems](../../../pkg/util/paramtable/component_param.go#L2824),
 [defaults](../../../configs/milvus.yaml#L528),
 [refresh tests](../../../pkg/util/paramtable/component_param_test.go#L161).
 
-The following matrix describes routing when streaming is enabled. Existing API
-validation remains in force; an unsupported valid shape falls back to Batch,
-whereas an invalid request is not made valid by this feature.
+The following matrix describes routing when streaming is enabled and the result is
+not [small](#small-results). Existing API validation remains in force; an
+unsupported valid shape falls back to Batch, whereas an invalid request is not
+made valid by this feature.
 
 | Category | Request shape | Current path |
 | --- | --- | --- |

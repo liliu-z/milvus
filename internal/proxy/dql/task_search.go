@@ -129,7 +129,7 @@ type SearchTask struct {
 	userOutputFields       []string
 	userDynamicFields      []string
 	highlighter            Highlighter
-	resultBuf              *typeutil.ConcurrentSet[*internalpb.SearchResults]
+	resultBuf              []*internalpb.SearchResults // In shard order: the reducers keep the first of equal candidates.
 	reducedResult          *milvuspb.SearchResults
 	reducedScoreInfo       searchScoreInfo
 	reducedSubResults      []*milvuspb.SearchResults
@@ -607,7 +607,6 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		}
 	}
 
-	t.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
 	if t.GetCollectSearchReadUsage() {
 		if t.aggCtx != nil {
 			t.SearchReadFieldIds = append(t.SearchReadFieldIds, t.aggCtx.ReadFieldIDs()...)
@@ -1700,14 +1699,11 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 }
 
 func (t *SearchTask) executeByQueryView(ctx context.Context) error {
-	if t.resultBuf == nil {
-		t.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
-	}
-
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries or Hybrid sub-searches.
-	enableReduceStream := !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
+	enableReduceStream := !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool() &&
+		!t.resultFitsOneChunk(reduceStreamChunkBytes)
 	t.preAllocFactor = paramtable.Get().ProxyCfg.ReduceStreamPreAllocFactor.GetAsFloat()
 	searchRequest := t.SearchRequest
 	if enableReduceStream && len(t.orderByFields) > 0 &&
@@ -1751,9 +1747,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		}
 		t.physicalHits = result.Hits
 		if result.Stream == nil && result.SubStreams == nil {
-			for _, searchResult := range result.Results {
-				t.resultBuf.Insert(searchResult)
-			}
+			t.resultBuf = result.Results
 			t.queryViewPlans = append([]queryclient.ShardPlan{}, result.Plans...)
 			return nil
 		}
@@ -2533,15 +2527,12 @@ func (t *SearchTask) collectSearchResults(ctx context.Context) ([]*internalpb.Se
 		mlog.Warn(ctx, "search task wait to finish timeout!")
 		return nil, merr.Wrapf(t.TraceCtx().Err(), "search task wait to finish timeout, msgID=%d", t.ID())
 	default:
-		toReduceResults := make([]*internalpb.SearchResults, 0)
 		mlog.Debug(ctx, "all searches are finished or canceled")
-		t.resultBuf.Range(func(res *internalpb.SearchResults) bool {
-			toReduceResults = append(toReduceResults, res)
+		for _, res := range t.resultBuf {
 			mlog.Debug(ctx, "proxy receives one search result",
 				mlog.Int64("sourceID", res.GetBase().GetSourceID()))
-			return true
-		})
-		return toReduceResults, nil
+		}
+		return t.resultBuf, nil
 	}
 }
 

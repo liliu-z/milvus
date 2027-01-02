@@ -3851,7 +3851,7 @@ Disabled if the value is less or equal to 0.`,
 		FallbackKeys: []string{"proxy.queryView.enableReduceStream"},
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false) use adaptive replica selection and hedging.",
+		Doc:          "Refreshable. Route supported new requests through Streaming Reduce, except an ordinary Search or Query whose worker results always fit one Chunk (chunkBytes). Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false, or small results) use adaptive replica selection and hedging.",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)
@@ -3862,7 +3862,7 @@ Disabled if the value is less or equal to 0.`,
 		FallbackKeys: []string{"proxy.queryView.reduceStreamChunkBytes"},
 		Version:      "3.1.0",
 		DefaultValue: defaultReduceStreamChunkBytes,
-		Doc:          "Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.",
+		Doc:          "Refreshable. Reducible-payload byte threshold captured once per request. An ordinary Search or Query whose worker results always fit one Chunk uses batch reduction. Invalid or non-positive values use the default of 262144 bytes.",
 		Export:       true,
 		Formatter: func(value string) string {
 			size, err := strconv.Atoi(value)

@@ -18,7 +18,10 @@ package proxy
 
 import (
 	"context"
+	"io"
+	"maps"
 	"net"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1174,6 +1177,135 @@ func TestSearchPostExecuteViewRetry(t *testing.T) {
 			require.Equal(t, want, client.server.reads.Load())
 			require.Equal(t, want, client.server.plans.Load())
 			require.Equal(t, want, client.server.searches.Load())
+		})
+	}
+}
+
+// shardHitsClient plans a worker only for the shards that have hits.
+type shardHitsClient struct {
+	queryclient.QueryPlanClient
+	queryclient.ViewQueryServiceClient
+	hits  map[string]*internalpb.SearchResults // by vchannel, nil without a worker
+	plans atomic.Int32
+}
+
+type shardHitsSubscription struct{ qviews.ReplicaSnapshot }
+
+func (s shardHitsSubscription) Snapshot() qviews.ReplicaSnapshot { return s.ReplicaSnapshot }
+func (shardHitsSubscription) Close() error                       { return nil }
+
+func (c *shardHitsClient) ResolveVChannels(context.Context, int64) ([]string, error) {
+	return slices.Sorted(maps.Keys(c.hits)), nil
+}
+
+func (*shardHitsClient) SubscribeReplicas(_ string, handler wal.ReplicaWatchHandler) (wal.ReplicaWatchSubscription, error) {
+	sub := shardHitsSubscription{qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}}}}
+	handler(sub.Snapshot())
+	return sub, nil
+}
+
+func (c *shardHitsClient) GetQueryPlan(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	c.plans.Add(1)
+	plan := &viewpb.QueryPlan{
+		ShardId: shard.IntoProto(), Version: &viewpb.QueryViewVersion{QueryVersion: 1},
+		Mvcc:    &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 100},
+		Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.CloneOf(req.GetLegacySearchRequest())},
+	}
+	if c.hits[shard.VChannel] != nil {
+		plan.WorkNodes = []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 1}}}}
+	}
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+}
+
+func (c *shardHitsClient) SearchOnView(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+	return &viewpb.SearchOnViewResponse{LegacyResults: proto.CloneOf(c.hits[req.GetShardId().GetVchannel()])}, nil
+}
+
+type shardHitsStream struct{ chunk *internalpb.SearchResults }
+
+func (s *shardHitsStream) Recv() (*internalpb.SearchResults, error) {
+	if s.chunk == nil {
+		return nil, io.EOF
+	}
+	chunk := s.chunk
+	s.chunk = nil
+	return chunk, nil
+}
+func (s *shardHitsStream) Interrupt() (*internalpb.SearchResults, error) { return s.Recv() }
+func (*shardHitsStream) Close() error                                    { return nil }
+
+func (c *shardHitsClient) SearchOnViewStream(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (reduce.ReduceStream[*internalpb.SearchResults], error) {
+	return &shardHitsStream{proto.CloneOf(c.hits[req.GetShardId().GetVchannel()])}, nil
+}
+
+// TestSearchRepeatsOnlyForReducedTopK runs the public Search with its real task
+// on shards with and without workers. Proxy repeats a Search that returns fewer
+// hits than requested only if a worker reduced its TopK.
+func TestSearchRepeatsOnlyForReducedTopK(t *testing.T) {
+	hits := func(reduced bool) *internalpb.SearchResults {
+		return &internalpb.SearchResults{
+			Status: merr.Success(), MetricType: "IP", NumQueries: 1, TopK: 10, IsTopkReduce: reduced,
+			ResultData: &schemapb.SearchResultData{
+				NumQueries: 1, TopK: 10, Topks: []int64{3}, Scores: []float32{3, 2, 1},
+				Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}},
+			},
+		}
+	}
+	placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
+		Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 16)},
+	}}})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		hits map[string]*internalpb.SearchResults
+		rows int
+		runs int32
+	}{
+		{name: "no shard has a worker", hits: map[string]*internalpb.SearchResults{"v0": nil}, runs: 1},
+		{name: "one shard has no worker", hits: map[string]*internalpb.SearchResults{"v0": nil, "v1": hits(false)}, rows: 3, runs: 1},
+		{name: "a worker reduced its TopK", hits: map[string]*internalpb.SearchResults{"v0": nil, "v1": hits(true)}, rows: 3, runs: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, _ := newAutoLoadSchedulingProxy(t)
+			previous := rateCol
+			require.NoError(t, node.initRateCollector())
+			t.Cleanup(func() { rateCol = previous })
+			client := &shardHitsClient{hits: tc.hits}
+			node.viewQueryClient = queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{}, client, client, client)
+			t.Cleanup(node.viewQueryClient.Close)
+			require.NoError(t, node.sched.Start())
+
+			cfg := &Params.ProxyCfg
+			t.Cleanup(func() {
+				require.NoError(t, Params.Reset(cfg.EnableReduceStream.Key))
+				require.NoError(t, Params.Reset(cfg.ReduceStreamChunkBytes.Key))
+			})
+			var want *milvuspb.SearchResults
+			for _, mode := range []struct{ name, enabled, chunkBytes string }{
+				{"streaming", "true", "32"}, {"default", "true", "262144"}, {"disabled", "false", "262144"},
+			} {
+				require.NoError(t, Params.Save(cfg.EnableReduceStream.Key, mode.enabled))
+				require.NoError(t, Params.Save(cfg.ReduceStreamChunkBytes.Key, mode.chunkBytes))
+				client.plans.Store(0)
+				rsp, err := node.Search(node.ctx, &milvuspb.SearchRequest{
+					DbName: "db", CollectionName: "collection", Nq: 1,
+					SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder},
+					SearchParams: []*commonpb.KeyValuePair{
+						{Key: "anns_field", Value: "vector"}, {Key: "topk", Value: "10"}, {Key: "metric_type", Value: "IP"}, {Key: "params", Value: "{}"},
+					},
+				})
+				require.NoError(t, err, mode.name)
+				require.NoError(t, merr.Error(rsp.GetStatus()), mode.name)
+				require.Len(t, rsp.GetResults().GetScores(), tc.rows, mode.name)
+				require.Equal(t, tc.runs*int32(len(tc.hits)), client.plans.Load(), mode.name)
+				if want == nil {
+					want = rsp
+				}
+				if tc.rows == 0 {
+					rsp.Results.Ids = want.Results.Ids // Batch keeps the type of an empty ID list.
+				}
+				require.True(t, proto.Equal(want, rsp), "%s: want=%v\ngot=%v", mode.name, want, rsp)
+			}
 		})
 	}
 }
