@@ -326,6 +326,38 @@ VarcharIn(benchmark::State& state) {
     }
 }
 
+// A retrieve returns its visible rows in key order. Arguments: visible rows,
+// limit (0 = none), whether they hold the largest keys (1) or spread evenly
+// over the key range (0).
+template <typename Reader>
+void
+PkFirstN(benchmark::State& state, const Reader& reader) {
+    const auto visible = static_cast<size_t>(state.range(0));
+    TargetBitmap mask(kRows, true);
+    for (size_t row = 0; row < kRows; ++row) {
+        const auto rank = RankOf(row);
+        if (state.range(2) ? rank >= kRows - visible
+                           : rank % (kRows / visible) == 0) {
+            mask.reset(row);
+        }
+    }
+    state.counters["visible"] = static_cast<double>(kRows - mask.count());
+    for (auto _ : state) {
+        auto result = reader->FindFirstN(state.range(1), mask.view());
+        benchmark::DoNotOptimize(result);
+    }
+}
+
+void
+Int64PkFirstN(benchmark::State& state) {
+    PkFirstN(state, MakeInt64Reader(MakeValues(0)));
+}
+
+void
+VarcharPkFirstN(benchmark::State& state) {
+    PkFirstN(state, MakeVarcharReader(MakeValues(0)));
+}
+
 // Baseline: the raw column scan a query falls back to without the index.
 // Arguments: distinct values (0 = unique), percent of rows matched.
 void
@@ -345,6 +377,8 @@ RawInt64LessThan(benchmark::State& state) {
 }
 
 const std::vector<int64_t> kPercents{1, 5, 10, 30, 50, 70, 90};
+const std::vector<int64_t> kVisibleRows{
+    1, 100, 1'000, 10'000, 50'000, 100'000, 200'000, 500'000, 1'000'000};
 const std::vector<int64_t> kEqualityOps{
     static_cast<int64_t>(CompareOp::Equal),
     static_cast<int64_t>(CompareOp::NotEqual)};
@@ -377,6 +411,12 @@ BENCHMARK(milvus::index::Int64In)
     ->Unit(benchmark::kMicrosecond);
 BENCHMARK(milvus::index::VarcharIn)
     ->ArgsProduct({{10}, {20, 40}, {2}, {1, 0}})
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK(milvus::index::Int64PkFirstN)
+    ->ArgsProduct({milvus::index::kVisibleRows, {0, 10}, {0, 1}})
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK(milvus::index::VarcharPkFirstN)
+    ->ArgsProduct({milvus::index::kVisibleRows, {0, 10}, {0, 1}})
     ->Unit(benchmark::kMicrosecond);
 BENCHMARK(milvus::index::RawInt64LessThan)
     ->ArgsProduct({{0}, milvus::index::kPercents})

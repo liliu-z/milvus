@@ -938,37 +938,18 @@ SortedStorageView<T>::Contain(const T& value) const {
 }
 
 template <typename T>
-static std::pair<std::vector<int64_t>, bool>
-CollectPkOffsets(const SortedStorageView<T>& values,
-                 int64_t limit,
-                 const BitsetTypeView& mask) {
-    const size_t cap = limit > 0 ? static_cast<size_t>(limit) : SIZE_MAX;
-    std::vector<int64_t> rows;
-    rows.reserve(std::min(cap, mask.size()));
-    std::optional<owned_t<T>> tail;
-    const bool more = values.AppendPkOffsets(mask, cap, rows, tail);
-    return {std::move(rows), more};
-}
-
-template <typename T>
-std::pair<std::vector<int64_t>, bool>
-SortedStorageView<T>::FindFirstN(int64_t limit,
-                                 const BitsetTypeView& bitset) const {
-    return CollectPkOffsets(*this, limit, bitset);
-}
-
-template <typename T>
 bool
 SortedStorageView<T>::AppendPkOffsets(const BitsetTypeView& mask,
                                       size_t cap,
                                       std::vector<int64_t>& rows,
-                                      std::optional<T>& tail) const {
+                                      std::optional<T>& tail,
+                                      size_t steps) const {
     if (data_.size == 0) {
         return false;
     }
     const auto size = mask.size();
     const auto* it = data_.data;
-    const auto* end = it + data_.size;
+    const auto* end = it + std::min(data_.size, steps);
     // Only the first run can continue a key emitted by an earlier cell.
     // Resolve it even after reaching the limit, before deciding has_more.
     if (tail) {
@@ -1491,8 +1472,44 @@ template <typename T>
 std::pair<std::vector<int64_t>, bool>
 SortedIndexReader<T>::FindFirstN(int64_t limit,
                                  const BitsetTypeView& bitset) const {
+    using namespace sorted_reader_detail;
     const auto& storage = GetStorage();
-    return storage->values.FindFirstN(limit, bitset);
+    const auto& state = storage->state;
+    const auto& values = storage->values;
+    const size_t cap = limit > 0 ? static_cast<size_t>(limit) : SIZE_MAX;
+    const auto* positions = RowPositions(state);
+    const auto steps = positions == nullptr
+                           ? SIZE_MAX
+                           : PkWalkSteps(bitset, state.total_num_rows, cap);
+    if (steps != 0) {
+        std::vector<int64_t> rows;
+        rows.reserve(std::min(cap, bitset.size()));
+        std::optional<owned_t<T>> tail;
+        const bool more =
+            values.AppendPkOffsets(bitset, cap, rows, tail, steps);
+        if (more || steps == SIZE_MAX) {
+            return {std::move(rows), more};
+        }
+    }
+    std::vector<uint64_t> hits;
+    for (auto row = bitset.find_first(false);
+         row && *row < state.total_num_rows;
+         row = bitset.find_next(*row, false)) {
+        if (!(*state.valid_bitset)[*row]) {
+            continue;
+        }
+        const auto position = positions[*row];
+        if (!values.ValidReverseIndex(position)) {
+            ThrowInfo(DataFormatBroken,
+                      "sorted value offset {} is invalid for row {}",
+                      position,
+                      *row);
+        }
+        hits.push_back(PkHit(position, *row));
+    }
+    return LatestPerKey<T>(std::move(hits), cap, [&](size_t position) {
+        return values.ValueAt(position);
+    });
 }
 
 template <typename T>
@@ -1679,21 +1696,16 @@ SortedStorageView<std::string_view>::Contain(
     });
 }
 
-std::pair<std::vector<int64_t>, bool>
-SortedStorageView<std::string_view>::FindFirstN(
-    int64_t limit, const BitsetTypeView& bitset) const {
-    return CollectPkOffsets(*this, limit, bitset);
-}
-
 bool
 SortedStorageView<std::string_view>::AppendPkOffsets(
     const BitsetTypeView& mask,
     size_t cap,
     std::vector<int64_t>& rows,
-    std::optional<std::string>&) const {
+    std::optional<std::string>&,
+    size_t steps) const {
     // A complete posting list belongs to exactly one dictionary block.
     return VisitLayout(*layout_, [&](const auto& layout) {
-        const auto count = layout.UniqueCount();
+        const auto count = std::min<size_t>(layout.UniqueCount(), steps);
         for (size_t i = 0; i < count; ++i) {
             const auto posting = layout.Posting(i);
             int64_t latest = -1;
