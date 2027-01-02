@@ -1893,6 +1893,41 @@ TEST(SortedIndexArtifactTest, FirstNMatchesScanAtAnyDensity) {
     });
 }
 
+// Past 2^22 rows a sorted position needs one more digit than a smaller index.
+TEST(SortedIndexArtifactTest, FirstNOrdersPositionsOfALargeIndex) {
+    constexpr size_t rows = (size_t{1} << 22) + 5000;
+    // The multiplier is prime and does not divide rows, so keys are unique.
+    std::vector<int64_t> values(rows);
+    for (size_t row = 0; row < rows; ++row) {
+        values[row] = static_cast<int64_t>(row * 7919 % rows);
+    }
+    const ScalarTestData<int64_t> data(values);
+    auto params = ScalarReaderBackends()
+                      .Get<int64_t>("SortedInt64")
+                      .LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 6;
+    const auto reader =
+        OpenSortedRows(MakePackedArtifactBuffer(BuildRows(data, 6, params)),
+                       params,
+                       false,
+                       false)
+            ->CreateReader(nullptr);
+
+    // A key is its own sorted position: show some at both ends of the range.
+    TargetBitmap mask(rows, true);
+    std::vector<int64_t> expected(rows, -1);
+    for (size_t row = 0; row < rows; ++row) {
+        const auto key = static_cast<size_t>(values[row]);
+        if (key % 7 == 0 && (key < 4000 || key >= rows - 4000)) {
+            mask.reset(row);
+            expected[key] = static_cast<int64_t>(row);
+        }
+    }
+    std::erase(expected, -1);
+    const auto& pk = dynamic_cast<const IPkLookupReader<int64_t>&>(*reader);
+    EXPECT_EQ(pk.FindFirstN(0, mask.view()), std::make_pair(expected, false));
+}
+
 TEST(SortedIndexArtifactTest, StringPkStepsCountPostings) {
     constexpr size_t rows = 1000;
     SortedStringPostingList frequent;
