@@ -143,6 +143,32 @@ func TestToMilvusErrorCancellationAndTransport(t *testing.T) {
 	}
 }
 
+func TestBatchErrorKeepsRetryDecision(t *testing.T) {
+	require.False(t, RetryableRequestError(nil))
+	for _, tc := range []struct {
+		source error
+		want   bool
+	}{
+		{viewerror.NewViewInvalidated("retired"), true},
+		{viewerror.NewViewNotFound("missing"), true},
+		{viewerror.NewOnShutdownError("stopping"), true},
+		{viewerror.NewNotPrimaryError("moved"), true},
+		{status.Error(codes.Unavailable, "disconnected"), true},
+		{viewerror.NewUnknownError("unexpected"), false},
+		{status.Error(codes.ResourceExhausted, "message larger than max"), false},
+		{status.Error(codes.Canceled, "stopped"), false},
+		{io.EOF, false},
+		{viewerror.NewGRPCStatusFromError(merr.ErrServiceTooManyRequests).Err(), false},
+	} {
+		got := toBatchError(tc.source)
+		requireBusinessError(t, got)
+		require.Equal(t, merr.Status(ToMilvusError(tc.source)), merr.Status(got))
+		require.Equal(t, tc.want, RetryableRequestError(tc.source), tc.source)
+		require.Equal(t, tc.want, RetryableRequestError(ToMilvusError(got)), tc.source)
+	}
+	require.False(t, RetryableRequestError(merr.WrapErrServiceUnavailableMsg("no original error")))
+}
+
 func TestPublicQueryEntrypointsNormalizeEarlyErrors(t *testing.T) {
 	mockey.PatchConvey("resolver failures cross every public query boundary", t, func() {
 		mockey.Mock((*legacyResolver).ResolveVChannels).Return(nil, viewerror.NewViewNotFound("no view")).Build()

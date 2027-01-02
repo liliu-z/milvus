@@ -16,8 +16,6 @@ import (
 	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel"
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -41,7 +39,6 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
-	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -1686,8 +1683,8 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries or Hybrid sub-searches.
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
-	enableReduceStream := !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool() &&
-		!t.resultFitsOneChunk(reduceStreamChunkBytes)
+	streamable := !t.GetCollectSearchReadUsage() && paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
+	enableReduceStream := streamable && !t.resultFitsOneChunk(reduceStreamChunkBytes)
 	t.preAllocFactor = paramtable.Get().ProxyCfg.ReduceStreamPreAllocFactor.GetAsFloat()
 	searchRequest := t.SearchRequest
 	if enableReduceStream && len(t.orderByFields) > 0 &&
@@ -1697,10 +1694,10 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		searchRequest = proto.Clone(searchRequest).(*internalpb.SearchRequest)
 		searchRequest.Offset = 0
 	}
-	// Batch retries within each shard before returning. Streaming may fail after
-	// a shard emits a Chunk, so Proxy bounds whole-request retries here.
+	// A request that outlasts the retries within its shards is repeated as a
+	// whole, on either path. Streaming may also fail after a shard emits a Chunk.
 	maxAttempts := 1
-	if enableReduceStream {
+	if streamable {
 		maxAttempts = max(1, legacy.MaxRetries())
 	}
 
@@ -1716,10 +1713,10 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			ReturnHitLocations:     t.aggCtx == nil && (t.needRequery || t.usesOrderByPipeline()),
 		})
 		if err != nil {
-			if enableReduceStream && ctx.Err() != nil {
+			if streamable && ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if enableReduceStream && viewerror.AsViewError(err).IsRetryable() {
+			if streamable && queryclient.RetryableRequestError(err) {
 				lastErr = err
 				continue
 			}
@@ -1767,7 +1764,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			reducedResult, reducedScoreInfo, recvErr = t.consumeSearchResultStream(result.Stream, searchRequest, scoreInfo, collectMetadata)
 			closeErr = result.Stream.Close()
 		}
-		retryable := recvErr != nil && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
+		retryable := queryclient.RetryableRequestError(recvErr)
 		if recvErr != nil {
 			if closeErr != nil {
 				mlog.Warn(ctx, "failed to close Search result stream", mlog.Err(closeErr))

@@ -83,6 +83,26 @@ func ToMilvusError(err error) (result error) {
 	return merr.WrapErrServiceInternalErr(err, "query execution failed")
 }
 
+// errRetryableRequest marks the public error of a Batch request that may be
+// repeated as a whole.
+var errRetryableRequest = errors.New("retryable request")
+
+// toBatchError converts a failed Batch fan-out, and keeps what the public error
+// does not tell: whether the same failure in a stream Recv, which the caller
+// receives unconverted, lets it repeat the request.
+func toBatchError(err error) error {
+	if retryableQueryError(err) {
+		return merr.Mark(ToMilvusError(err), errRetryableRequest)
+	}
+	return ToMilvusError(err)
+}
+
+// RetryableRequestError reports whether the caller may repeat a whole Search or
+// Query whose shards exhausted their own retries.
+func RetryableRequestError(err error) bool {
+	return errors.Is(err, errRetryableRequest) || retryableQueryError(err)
+}
+
 func restoreBusinessError(business *commonpb.Status) error {
 	err := merr.Error(business)
 	switch business.GetCode() {

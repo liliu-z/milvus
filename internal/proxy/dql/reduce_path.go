@@ -16,6 +16,8 @@
 package dql
 
 import (
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -104,7 +106,12 @@ func (t *SearchTask) resultFitsOneChunk(chunkBytes int) bool {
 	}
 	rows := t.GetNq() * t.GetTopk()
 	if t.GetIsAdvanced() {
-		// Batch returns all sub-results of a worker in one response.
+		// Batch sends all sub-searches to a worker in one message, which the
+		// worker may not admit although it receives each of them alone. It also
+		// returns all sub-results in one response.
+		if proto.Size(t.SearchRequest) > chunkBytes {
+			return false
+		}
 		rows = 0
 		for _, sub := range t.GetSubReqs() {
 			rows += sub.GetNq() * sub.GetTopk()

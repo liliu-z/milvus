@@ -146,6 +146,9 @@ result cannot exceed `chunkBytes` or `quotaAndLimits.limits.maxOutputSize`:
   sort keys, the `calc_distance` vector, and the output fields unless requery
   reads them later. Each must have a fixed width: a number, a Boolean, a timestamp
   or a dense vector.
+- A Hybrid request is itself no larger than `chunkBytes`. Batch sends all its
+  sub-searches to a worker in one message, and the worker may not admit that
+  message although it receives each sub-search alone.
 - Everything else keeps streaming: VARCHAR (also as primary key), ARRAY, JSON (with
   dynamic fields), GEOMETRY, TEXT, sparse vector and vector array columns, grouped
   Search, Hybrid and Query, other unlimited Query, element-level Query, QueryScan
@@ -164,6 +167,11 @@ arrival and leaves group values out of the quota.
 
 Batch Query rejects a primary key that two vchannels return beyond `LIMIT`, which
 Streaming Reduce does not read.
+
+Proxy repeats these Batch requests as a whole for the same errors and with the
+same budget as Streaming Reduce, after the retries within each shard. Requests
+that cannot stream, or do not because `proxy.reduceStream.enabled` is off, still
+fail after the shard retries.
 
 ### Limits and Verification
 

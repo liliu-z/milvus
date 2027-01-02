@@ -233,7 +233,7 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, toBatchError(err)
 	}
 	results, err := collector.Reduce(ctx, req.Req, shardPlans)
 	if err != nil {
@@ -394,7 +394,7 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, toBatchError(err)
 	}
 	results, err := collector.Reduce(ctx, req, shardPlans)
 	if err != nil {

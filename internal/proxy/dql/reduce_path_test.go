@@ -27,21 +27,27 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -170,6 +176,10 @@ func TestResultFitsOneChunk(t *testing.T) {
 	require.False(t, search(func(task *SearchTask) { task.rerankMeta = &funcScoreRerankMeta{inputFieldIDs: []int64{101}} }))
 	require.True(t, search(func(task *SearchTask) { task.IsAdvanced, task.SubReqs = true, subs(2) }))
 	require.False(t, search(func(task *SearchTask) { task.IsAdvanced, task.SubReqs = true, subs(3) }), "one worker returns all sub-results together")
+	require.False(t, search(func(task *SearchTask) {
+		task.IsAdvanced, task.SubReqs = true, subs(2)
+		task.SubReqs[0].SerializedExprPlan = make([]byte, 600) // A Chunk for both sub-searches.
+	}), "one worker receives all sub-searches together")
 	for _, hybrid := range []bool{false, true} {
 		require.False(t, search(func(task *SearchTask) {
 			task.Nq, task.GroupByFieldId, task.IsAdvanced, task.SubReqs = 1, 101, hybrid, subs(1)
@@ -232,6 +242,17 @@ type pathWorkers struct {
 	searches        map[string][]*internalpb.SearchResults // by vchannel, node and sub-search field
 	queries         map[string]*internalpb.RetrieveResults // by vchannel and node
 	batch, streamed atomic.Int32
+
+	failure  error // of the first failures worker RPCs of the first shard
+	failures int32
+	attempts atomic.Int32 // worker RPCs of the first shard
+}
+
+func (w *pathWorkers) fail(vchannel string) error {
+	if vchannel == pathChannels[0] && w.attempts.Add(1) <= w.failures {
+		return w.failure
+	}
+	return nil
 }
 
 var pathChannels = []string{"path-dml_0_1v0", "path-dml_1_1v1"}
@@ -281,6 +302,9 @@ func pathWorkerKey(vchannel string, node int64) string { return fmt.Sprintf("%s/
 
 func (w *pathWorkers) SearchOnView(_ context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	w.batch.Add(1)
+	if err := w.fail(req.GetShardId().GetVchannel()); err != nil {
+		return nil, err
+	}
 	results := w.searches[pathWorkerKey(req.GetShardId().GetVchannel(), node.(qviews.QueryNode).ID)]
 	if !req.GetLegacyReq().GetIsAdvanced() {
 		return &viewpb.SearchOnViewResponse{LegacyResults: proto.CloneOf(results[0])}, nil
@@ -299,6 +323,10 @@ func (w *pathWorkers) SearchOnView(_ context.Context, node qviews.WorkNode, req 
 func (w *pathWorkers) SearchOnViewStream(_ context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (reduce.ReduceStream[*internalpb.SearchResults], error) {
 	w.streamed.Add(1)
 	stream := &fakeLegacySearchStream{}
+	if err := w.fail(req.GetShardId().GetVchannel()); err != nil {
+		stream.recv = []fakeLegacySearchRecv{{err: err}}
+		return stream, nil
+	}
 	result := w.searches[pathWorkerKey(req.GetShardId().GetVchannel(), node.(qviews.QueryNode).ID)][req.GetLegacyReq().GetFieldId()]
 	err := searchreducestream.SplitSearchResult(proto.CloneOf(result), int(req.GetStreamChunkBytes()), func(chunk *internalpb.SearchResults) error {
 		stream.recv = append(stream.recv, fakeLegacySearchRecv{chunk: proto.CloneOf(chunk)})
@@ -309,6 +337,9 @@ func (w *pathWorkers) SearchOnViewStream(_ context.Context, node qviews.WorkNode
 
 func (w *pathWorkers) QueryOnView(_ context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 	w.batch.Add(1)
+	if err := w.fail(req.GetShardId().GetVchannel()); err != nil {
+		return nil, err
+	}
 	result := w.queries[pathWorkerKey(req.GetShardId().GetVchannel(), node.(qviews.QueryNode).ID)]
 	return &viewpb.QueryOnViewResponse{LegacyResults: proto.CloneOf(result)}, nil
 }
@@ -316,6 +347,10 @@ func (w *pathWorkers) QueryOnView(_ context.Context, node qviews.WorkNode, req *
 func (w *pathWorkers) QueryOnViewStream(_ context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (reduce.ReduceStream[*internalpb.RetrieveResults], error) {
 	w.streamed.Add(1)
 	stream := &fakeLegacyQueryStream{}
+	if err := w.fail(req.GetShardId().GetVchannel()); err != nil {
+		stream.recv = []fakeLegacyQueryRecv{{err: err}}
+		return stream, nil
+	}
 	result := w.queries[pathWorkerKey(req.GetShardId().GetVchannel(), node.(qviews.QueryNode).ID)]
 	err := queryreducestream.SplitRetrieveResult(proto.CloneOf(result), int(req.GetStreamChunkBytes()), func(chunk *internalpb.RetrieveResults) error {
 		stream.recv = append(stream.recv, fakeLegacyQueryRecv{chunk: proto.CloneOf(chunk)})
@@ -842,6 +877,31 @@ func TestDefaultPathMatchesStreaming(t *testing.T) {
 		})
 	}
 
+	t.Run("hybrid sends large inputs separately", func(t *testing.T) {
+		for nq, want := range map[int64]bool{1: true, 80: false} {
+			request := &internalpb.SearchRequest{Nq: nq, IsAdvanced: true}
+			for field := int64(0); field < 2; field++ {
+				request.SubReqs = append(request.SubReqs, &internalpb.SubSearchRequest{Nq: nq, Topk: 1, MetricType: "IP", FieldId: field, PlaceholderGroup: make([]byte, nq*2048*4)})
+			}
+			workers := &pathWorkers{nodes: 1, searches: make(map[string][]*internalpb.SearchResults)}
+			rng := rand.New(rand.NewSource(nq))
+			for shard, key := range []string{first, second} {
+				for range request.SubReqs {
+					workers.searches[key] = append(workers.searches[key], pathSearchResult(rng, slices.Repeat([][]int64{{int64(shard)}}, int(nq)), 1, "IP"))
+				}
+			}
+			workers.searches[first][1].FeatureBits = workers.searches[first][0].FeatureBits
+			_, stream, output, routed := runPathModes(t, workers, func(client queryclient.Client) pathOutput {
+				output := runPathSearch(pathSearchTask(t.Context(), schema, client, request, 1, 0))
+				output.metadata = nil // Batch reports a node's storage reads once for all sub-searches.
+				return output
+			})
+			require.Zero(t, output.code)
+			require.Equal(t, want, routed, nq)
+			requireSamePathOutput(t, stream, output)
+		}
+	})
+
 	t.Run("iterator returns more rows than its page", func(t *testing.T) {
 		workers := &pathWorkers{nodes: 1, queries: map[string]*internalpb.RetrieveResults{
 			first: pathQueryResult(sequence(0, 20_000), 1), second: pathQueryResult(sequence(1, 20_000), 1),
@@ -867,4 +927,81 @@ func TestDefaultPathMatchesStreaming(t *testing.T) {
 		require.Equal(t, merr.Code(merr.ErrParameterInvalid), output.code)
 		requireSamePathOutput(t, stream, output)
 	})
+}
+
+// TestSmallRequestsSurviveLostWorkers injects worker failures into small
+// requests, which select Batch, and into the same requests on Streaming Reduce.
+func TestSmallRequestsSurviveLostWorkers(t *testing.T) {
+	mixCoord := mockey.Mock((*namespaceRequeryMockNode).MixCoord).Return(&mocks.MockMixCoordClient{}).Build()
+	defer mixCoord.UnPatch()
+	lookup := mockey.Mock((*mocks.MockMixCoordClient).GetQueryViewLoadInfo).Return(
+		&querypb.GetQueryViewLoadInfoResponse{Status: merr.Success()}, nil).Build()
+	defer lookup.UnPatch()
+
+	schema, chunkBytes := mustNewSchemaInfo(pathSchema()), &paramtable.Get().ProxyCfg.ReduceStreamChunkBytes
+	defer func() { require.NoError(t, paramtable.Get().Reset(chunkBytes.Key)) }()
+	hybrid := &internalpb.SearchRequest{Nq: 1, IsAdvanced: true}
+	for field := int64(0); field < 2; field++ {
+		hybrid.SubReqs = append(hybrid.SubReqs, &internalpb.SubSearchRequest{Nq: 1, Topk: 1, MetricType: "IP", FieldId: field})
+	}
+	search := func(request *internalpb.SearchRequest) func(*testing.T, queryclient.Client) pathOutput {
+		return func(t *testing.T, client queryclient.Client) pathOutput {
+			task := pathSearchTask(t.Context(), schema, client, request, 1, 0)
+			task.node = &namespaceRequeryMockNode{}
+			return runPathSearch(task)
+		}
+	}
+	for kind, run := range map[string]func(*testing.T, queryclient.Client) pathOutput{
+		"Search": search(&internalpb.SearchRequest{Nq: 1, Topk: 1, MetricType: "IP"}),
+		"Hybrid": search(hybrid),
+		"Query": func(t *testing.T, client queryclient.Client) pathOutput {
+			task := pathQueryTask(t, schema, client, "pk >= 0", queryParams{limit: 1}, "pk")
+			task.node = &namespaceRequeryMockNode{}
+			return runPathQuery(task)
+		},
+	} {
+		for _, tc := range []struct {
+			name     string
+			failure  error
+			failures int32
+			want     error
+			attempts int32 // on Batch
+		}{
+			{"unavailable", status.Error(codes.Unavailable, "disconnected"), 3, nil, 4},
+			{"view not found", viewerror.NewGRPCStatusFromError(viewerror.NewViewNotFound("released")).Err(), 3, nil, 4},
+			{"still unavailable", status.Error(codes.Unavailable, "disconnected"), math.MaxInt32, merr.ErrServiceUnavailable, 9},
+			{"too large", status.Error(codes.ResourceExhausted, "message larger than max"), math.MaxInt32, merr.ErrServiceInternal, 1},
+			{"invalid", viewerror.NewGRPCStatusFromError(merr.SegcoreError(2042, "invalid ef")).Err(), math.MaxInt32, merr.SegcoreError(2042, "invalid ef"), 1},
+		} {
+			for _, routed := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/%s/batch=%t", kind, tc.name, routed), func(t *testing.T) {
+					workers := &pathWorkers{
+						nodes: 1, failure: viewerror.ConvertViewError("worker", tc.failure), failures: tc.failures,
+						searches: make(map[string][]*internalpb.SearchResults), queries: make(map[string]*internalpb.RetrieveResults),
+					}
+					rng := rand.New(rand.NewSource(1))
+					for shard, channel := range pathChannels {
+						key, ids := pathWorkerKey(channel, 0), []int64{int64(shard)}
+						result := pathSearchResult(rng, [][]int64{ids}, 1, "IP")
+						workers.searches[key] = []*internalpb.SearchResults{result, result}
+						workers.queries[key] = pathQueryResult(ids, 1)
+					}
+					if routed {
+						require.NoError(t, paramtable.Get().Reset(chunkBytes.Key))
+					} else {
+						require.NoError(t, paramtable.Get().Save(chunkBytes.Key, "32"))
+					}
+					client := newPathClient(workers, workers)
+					defer client.Close()
+					output := run(t, client)
+					require.Equal(t, merr.Code(tc.want), output.code)
+					require.Equal(t, routed, workers.batch.Load() > 0)
+					require.Equal(t, !routed, workers.streamed.Load() > 0)
+					if routed {
+						require.Equal(t, tc.attempts, workers.attempts.Load())
+					}
+				})
+			}
+		}
+	}
 }
