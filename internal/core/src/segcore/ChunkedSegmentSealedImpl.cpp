@@ -378,6 +378,66 @@ CopyTakenValues(const ColumnInterface::TakeResult& take,
                 CopyValue&& copy_value,
                 SetValidity&& set_validity) {
     const auto items = take.Access<T>();
+    if constexpr (std::is_arithmetic_v<T>) {
+        // The rows of a selective query are far apart, so nearly every value
+        // read misses the cache. Keep the loop free of calls: the CPU then
+        // has many of those reads in flight instead of waiting for each one.
+        if (const auto gather = take.GetFixedWidthGather(sizeof(T))) {
+            const auto size = items.Size();
+            const auto* cells = gather->cells.data();
+            const auto* cell_indices = gather->cell_indices;
+            const auto* cell_offsets = gather->cell_offsets;
+            for (int64_t i = 0; i < size; ++i) {
+                const auto& cell = cells[cell_indices[i]];
+                const auto row = cell_offsets[i];
+                const bool valid = !cell.validity || cell.validity[row];
+                set_validity(i, valid);
+                if (valid) {
+                    T value;
+                    std::memcpy(
+                        &value, cell.values + row * sizeof(T), sizeof(T));
+                    copy_value(i, value);
+                }
+            }
+            return;
+        }
+    }
+    if constexpr (std::is_same_v<T, std::string_view>) {
+        // A string takes two such reads, its offsets and then its bytes. Locate
+        // a block of strings and request their bytes before copying any.
+        if (const auto gather = take.GetStringGather()) {
+            constexpr int64_t kBlockRows = 32;
+            std::array<std::string_view, kBlockRows> values;
+            std::array<bool, kBlockRows> valid;
+            const auto size = items.Size();
+            for (int64_t begin = 0; begin < size; begin += kBlockRows) {
+                const auto count = std::min(kBlockRows, size - begin);
+                for (int64_t i = 0; i < count; ++i) {
+                    const auto& cell =
+                        gather->cells[gather->cell_indices[begin + i]];
+                    const auto row = gather->cell_offsets[begin + i];
+                    valid[i] = !cell.validity || cell.validity[row];
+                    if (valid[i]) {
+                        std::array<uint32_t, 2> bounds;
+                        std::memcpy(
+                            bounds.data(),
+                            cell.string_offsets + row * sizeof(uint32_t),
+                            sizeof(bounds));
+                        values[i] = {cell.values + bounds[0],
+                                     bounds[1] - bounds[0]};
+                        __builtin_prefetch(values[i].data());
+                    }
+                }
+                for (int64_t i = 0; i < count; ++i) {
+                    set_validity(begin + i, valid[i]);
+                    if (valid[i]) {
+                        copy_value(begin + i, values[i]);
+                    }
+                }
+            }
+            return;
+        }
+    }
     for (int64_t i = 0; i < items.Size(); ++i) {
         const auto item = items[i];
         set_validity(i, item.is_valid);

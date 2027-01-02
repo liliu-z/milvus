@@ -290,6 +290,25 @@ struct TakeBatch {
     int64_t size = 0;
 };
 
+// Addresses of every requested value, for a caller that copies them all in one
+// loop. The value at position i is row cell_offsets[i] of
+// cells[cell_indices[i]], and must not be read when the Cell's validity marks
+// that row as null. The addresses belong to the TakeResult.
+struct TakeGather {
+    struct Cell {
+        // Row r starts at values + r * (width of the value). For strings it
+        // spans offsets r and r + 1 of the uint32_t table at string_offsets.
+        // Values and offsets may be unaligned, so read them with memcpy.
+        const char* values = nullptr;
+        const char* string_offsets = nullptr;
+        // Empty when every row of the Cell is valid.
+        ValidityView validity;
+    };
+    std::vector<Cell> cells;
+    const int64_t* cell_indices = nullptr;
+    const int64_t* cell_offsets = nullptr;
+};
+
 template <typename T>
 struct TakeItem {
     std::optional<T> value;
@@ -339,6 +358,19 @@ class TakeResult {
         ThrowInfo(ErrorCode::NotImplemented,
                   "batched View access is unavailable for take target {}",
                   static_cast<int>(GetTargetType()));
+    }
+
+    // Set only when all requested Cells are already pinned, hold plain
+    // value_width-byte values or plain strings, and no candidate mask or data
+    // filter applies. Otherwise callers read item by item through Access().
+    virtual std::optional<TakeGather>
+    GetFixedWidthGather(size_t value_width) const {
+        return std::nullopt;
+    }
+
+    virtual std::optional<TakeGather>
+    GetStringGather() const {
+        return std::nullopt;
     }
 
     // A non-owning type-checked view over this result for a bounded caller

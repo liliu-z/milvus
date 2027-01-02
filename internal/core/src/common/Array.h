@@ -501,24 +501,6 @@ class ArrayView {
  public:
     ArrayView() = default;
 
-    ArrayView(const ArrayView& other)
-        : data_(other.data_),
-          length_(other.length_),
-          size_(other.size_),
-          element_type_(other.element_type_),
-          offsets_ptr_(other.offsets_ptr_),
-          element_nullable_(other.element_nullable_),
-          element_valid_data_(other.element_valid_data_),
-          has_invalid_element_(other.has_invalid_element_) {
-        AssertInfo(data_ != nullptr || (length_ == 0 && size_ == 0),
-                   "data pointer for non-empty ArrayView cannot be nullptr");
-        if (length_ > 0 && IsVariableDataType(element_type_)) {
-            AssertInfo(offsets_ptr_ != nullptr,
-                       "for array with variable length elements, offsets_ptr "
-                       "must not be nullptr");
-        }
-    }
-
     ArrayView(char* data,
               int len,
               size_t size,

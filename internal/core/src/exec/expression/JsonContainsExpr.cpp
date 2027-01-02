@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -35,6 +36,7 @@
 #include "common/ScopedTimer.h"
 #include "exec/expression/ActiveRows.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/expression/SmallContainsAny.h"
 #include "fmt/core.h"
 #include "folly/FBVector.h"
 #include "monitor/Monitor.h"
@@ -368,6 +370,21 @@ PhyJsonContainsFilterExpr::ExecArrayContainsImpl(EvalCtx& context) {
                            std::unordered_set<bool>,
                            ankerl::unordered_dense::set<ExprValueType>>>;
 
+    // ArrayView elements are numbers in a plain array with no null elements
+    // (element-nullable fields read ArrayValueView), so a few numeric values
+    // are compared directly instead of hashing every element.
+    constexpr bool kCompareSmallSets = std::is_same_v<ArrayType, ArrayView> &&
+                                       std::is_arithmetic_v<ExprValueType> &&
+                                       !std::is_same_v<ExprValueType, bool>;
+    struct CachedValues {
+        TypedSet set;
+        // Empty when the set is too large.
+        std::conditional_t<kCompareSmallSets,
+                           std::optional<SmallContainsAny<ExprValueType>>,
+                           std::monostate>
+            small;
+    };
+
     auto* input = context.get_offset_input();
     const auto& bitmap_input = context.get_bitmap_input();
     auto next_batch_size = GetNextRealBatchSize(input, ElementLevel);
@@ -393,15 +410,21 @@ PhyJsonContainsFilterExpr::ExecArrayContainsImpl(EvalCtx& context) {
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
 
     if (!arg_inited_) {
-        auto elements = std::make_shared<TypedSet>();
-        elements->max_load_factor(0.5f);
+        auto elements = std::make_shared<CachedValues>();
+        auto& set = elements->set;
+        set.max_load_factor(0.5f);
         for (const auto& val : expr_->vals_) {
-            elements->insert(GetValueWithCastNumber<ExprValueType>(val));
+            set.insert(GetValueWithCastNumber<ExprValueType>(val));
+        }
+        if constexpr (kCompareSmallSets) {
+            if (set.size() <= SmallContainsAny<ExprValueType>::kMaxValues) {
+                elements->small.emplace(set);
+            }
         }
         arg_cached_set_ = elements;
         arg_inited_ = true;
     }
-    auto elements = std::static_pointer_cast<TypedSet>(arg_cached_set_);
+    auto elements = std::static_pointer_cast<CachedValues>(arg_cached_set_);
 
     int processed_cursor = 0;
     auto execute_sub_batch =
@@ -413,7 +436,7 @@ PhyJsonContainsFilterExpr::ExecArrayContainsImpl(EvalCtx& context) {
             const int size,
             TargetBitmapView res,
             TargetBitmapView valid_res,
-            const TypedSet& elements) {
+            const CachedValues& elements) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.
         if (data == nullptr) {
@@ -422,6 +445,11 @@ PhyJsonContainsFilterExpr::ExecArrayContainsImpl(EvalCtx& context) {
         }
         // Null elements match no value.
         auto executor = [&](const ArrayType& array) {
+            if constexpr (kCompareSmallSets) {
+                if (elements.small.has_value()) {
+                    return (*elements.small)(array);
+                }
+            }
             const auto array_size = GetArrayRowSize(array);
             for (size_t j = 0; j < array_size; ++j) {
                 if constexpr (std::is_same_v<ArrayType, ArrayValueView>) {
@@ -429,8 +457,9 @@ PhyJsonContainsFilterExpr::ExecArrayContainsImpl(EvalCtx& context) {
                         continue;
                     }
                 }
-                if (elements.find(array.template get_data_unchecked<GetType>(
-                        j)) != elements.end()) {
+                if (elements.set.find(
+                        array.template get_data_unchecked<GetType>(j)) !=
+                    elements.set.end()) {
                     return true;
                 }
             }
