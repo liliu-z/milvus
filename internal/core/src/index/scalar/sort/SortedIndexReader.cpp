@@ -1884,6 +1884,9 @@ SortedStorageView<std::string_view>::AppendPkOffsets(
                 rows.push_back(latest);
             }
         }
+        if (position) {
+            *position = count;
+        }
         return false;
     });
 }

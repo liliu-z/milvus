@@ -2072,6 +2072,9 @@ TEST(SortedIndexArtifactTest, StringPkStepsCountPostings) {
     EXPECT_TRUE(found.empty());
     EXPECT_FALSE(walk(1));
     EXPECT_EQ(found, std::vector<int64_t>{0});
+    // Nothing is left, so another call finds no row again.
+    EXPECT_FALSE(walk(rows));
+    EXPECT_EQ(found, std::vector<int64_t>{0});
 }
 
 TEST(SortedIndexArtifactTest, BlockedPredicatesMatchLegacyOnInterleavedRows) {
