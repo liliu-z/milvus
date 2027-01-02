@@ -56,101 +56,49 @@ func pathParams(kvs ...any) (params []*commonpb.KeyValuePair) {
 	return params
 }
 
-// TestMaxFieldBytes compares the limit with the payload size of the largest
-// value that each field accepts.
-func TestMaxFieldBytes(t *testing.T) {
-	const capacity, length = 5, 300
-	scalars := func(data *schemapb.ScalarField) *schemapb.FieldData {
+// TestFixedFieldBytes compares the width with the payload size of one value.
+func TestFixedFieldBytes(t *testing.T) {
+	scalar := func(data *schemapb.ScalarField) *schemapb.FieldData {
 		return &schemapb.FieldData{Field: &schemapb.FieldData_Scalars{Scalars: data}}
 	}
-	ints := func(rows int) *schemapb.ScalarField {
-		return &schemapb.ScalarField{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: slices.Repeat([]int32{math.MinInt32}, rows)}}}
-	}
-	longs := func(rows int) *schemapb.ScalarField {
-		return &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: slices.Repeat([]int64{math.MinInt64}, rows)}}}
-	}
-	bools := func(rows int) *schemapb.ScalarField {
-		return &schemapb.ScalarField{Data: &schemapb.ScalarField_BoolData{BoolData: &schemapb.BoolArray{Data: make([]bool, rows)}}}
-	}
-	floats := func(rows int) *schemapb.ScalarField {
-		return &schemapb.ScalarField{Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: make([]float32, rows)}}}
-	}
-	doubles := func(rows int) *schemapb.ScalarField {
-		return &schemapb.ScalarField{Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: make([]float64, rows)}}}
-	}
-	timestamps := func(rows int) *schemapb.ScalarField {
-		return &schemapb.ScalarField{Data: &schemapb.ScalarField_TimestamptzData{TimestamptzData: &schemapb.TimestamptzArray{Data: make([]int64, rows)}}}
-	}
-	strs := func(rows int) *schemapb.ScalarField {
-		return &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: slices.Repeat([]string{strings.Repeat("x", length)}, rows)}}}
-	}
+	small := scalar(&schemapb.ScalarField{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{math.MinInt32}}}})
 	vector := func(data *schemapb.VectorField) *schemapb.FieldData {
 		data.Dim = 16
 		return &schemapb.FieldData{Field: &schemapb.FieldData_Vectors{Vectors: data}}
 	}
-	for _, tc := range []struct {
-		dataType schemapb.DataType
-		largest  *schemapb.FieldData
-		exact    bool
-	}{
-		{schemapb.DataType_Bool, scalars(bools(1)), false},
-		{schemapb.DataType_Int8, scalars(ints(1)), true},
-		{schemapb.DataType_Int16, scalars(ints(1)), true},
-		{schemapb.DataType_Int32, scalars(ints(1)), true},
-		{schemapb.DataType_Int64, scalars(longs(1)), true},
-		{schemapb.DataType_Float, scalars(floats(1)), true},
-		{schemapb.DataType_Double, scalars(doubles(1)), true},
-		{schemapb.DataType_Timestamptz, scalars(timestamps(1)), true},
-		{schemapb.DataType_VarChar, scalars(strs(1)), true},
-		{schemapb.DataType_FloatVector, vector(&schemapb.VectorField{Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: make([]float32, 16)}}}), true},
-		{schemapb.DataType_BinaryVector, vector(&schemapb.VectorField{Data: &schemapb.VectorField_BinaryVector{BinaryVector: make([]byte, 2)}}), true},
-		{schemapb.DataType_Float16Vector, vector(&schemapb.VectorField{Data: &schemapb.VectorField_Float16Vector{Float16Vector: make([]byte, 32)}}), true},
-		{schemapb.DataType_BFloat16Vector, vector(&schemapb.VectorField{Data: &schemapb.VectorField_Bfloat16Vector{Bfloat16Vector: make([]byte, 32)}}), true},
-		{schemapb.DataType_Int8Vector, vector(&schemapb.VectorField{Data: &schemapb.VectorField_Int8Vector{Int8Vector: make([]byte, 16)}}), true},
+	for dataType, value := range map[schemapb.DataType]*schemapb.FieldData{
+		schemapb.DataType_Int8:           small,
+		schemapb.DataType_Int16:          small,
+		schemapb.DataType_Int32:          small,
+		schemapb.DataType_Int64:          scalar(&schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{math.MinInt64}}}}),
+		schemapb.DataType_Float:          scalar(&schemapb.ScalarField{Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: []float32{1}}}}),
+		schemapb.DataType_Double:         scalar(&schemapb.ScalarField{Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{1}}}}),
+		schemapb.DataType_Timestamptz:    scalar(&schemapb.ScalarField{Data: &schemapb.ScalarField_TimestamptzData{TimestamptzData: &schemapb.TimestamptzArray{Data: []int64{1}}}}),
+		schemapb.DataType_FloatVector:    vector(&schemapb.VectorField{Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: make([]float32, 16)}}}),
+		schemapb.DataType_BinaryVector:   vector(&schemapb.VectorField{Data: &schemapb.VectorField_BinaryVector{BinaryVector: make([]byte, 2)}}),
+		schemapb.DataType_Float16Vector:  vector(&schemapb.VectorField{Data: &schemapb.VectorField_Float16Vector{Float16Vector: make([]byte, 32)}}),
+		schemapb.DataType_BFloat16Vector: vector(&schemapb.VectorField{Data: &schemapb.VectorField_Bfloat16Vector{Bfloat16Vector: make([]byte, 32)}}),
+		schemapb.DataType_Int8Vector:     vector(&schemapb.VectorField{Data: &schemapb.VectorField_Int8Vector{Int8Vector: make([]byte, 16)}}),
 	} {
-		tc.largest.Type = tc.dataType
-		payload := typeutil.CalcFieldDataPayloadSize(tc.largest)
-		require.Positive(t, payload, tc.dataType)
-		field := &schemapb.FieldSchema{DataType: tc.dataType, TypeParams: pathParams(common.DimKey, 16, common.MaxLengthKey, length)}
-		if tc.exact {
-			require.Equal(t, payload, maxFieldBytes(field), tc.dataType)
-		} else {
-			require.LessOrEqual(t, payload, maxFieldBytes(field), tc.dataType)
-		}
-		notNull := maxFieldBytes(field)
+		value = proto.CloneOf(value)
+		value.Type = dataType
+		field := &schemapb.FieldSchema{DataType: dataType, TypeParams: pathParams(common.DimKey, 16)}
+		require.Equal(t, typeutil.CalcFieldDataPayloadSize(value), fixedFieldBytes(field), dataType)
 		field.Nullable = true
-		require.Equal(t, notNull+1, maxFieldBytes(field), tc.dataType)
+		require.Equal(t, typeutil.CalcFieldDataPayloadSize(value)+1, fixedFieldBytes(field), dataType)
 	}
-	for elementType, element := range map[schemapb.DataType]func(int) *schemapb.ScalarField{
-		schemapb.DataType_Bool: bools, schemapb.DataType_Int8: ints, schemapb.DataType_Int16: ints, schemapb.DataType_Int32: ints,
-		schemapb.DataType_Int64: longs, schemapb.DataType_Float: floats, schemapb.DataType_Double: doubles, schemapb.DataType_VarChar: strs,
-	} {
-		row := element(capacity)
-		typeutil.SetArrayElementValidData(row, slices.Repeat([]bool{true}, capacity))
-		largest := scalars(&schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{Data: []*schemapb.ScalarField{row}, ElementType: elementType}}})
-		largest.Type = schemapb.DataType_Array
-		field := &schemapb.FieldSchema{DataType: schemapb.DataType_Array, ElementType: elementType, TypeParams: pathParams(common.MaxCapacityKey, capacity, common.MaxLengthKey, length)}
-		payload := typeutil.CalcFieldDataPayloadSize(largest)
-		require.Positive(t, payload, elementType)
-		require.LessOrEqual(t, payload, maxFieldBytes(field), elementType)
-	}
+	require.Positive(t, fixedFieldBytes(&schemapb.FieldSchema{DataType: schemapb.DataType_Bool}))
 
-	for _, field := range []*schemapb.FieldSchema{
-		nil,
-		{DataType: schemapb.DataType_JSON},
-		{DataType: schemapb.DataType_Geometry},
-		{DataType: schemapb.DataType_Text, TypeParams: pathParams(common.MaxLengthKey, length)},
-		{DataType: schemapb.DataType_SparseFloatVector},
-		{DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector, TypeParams: pathParams(common.DimKey, 16, common.MaxCapacityKey, capacity)},
-		{DataType: schemapb.DataType_VarChar},
-		{DataType: schemapb.DataType_VarChar, AutoID: true, TypeParams: pathParams(common.MaxLengthKey, length)},
-		{DataType: schemapb.DataType_FloatVector},
-		{DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
-		{DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, TypeParams: pathParams(common.MaxCapacityKey, capacity)},
-		{DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_JSON, TypeParams: pathParams(common.MaxCapacityKey, capacity)},
-		{DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Array, TypeParams: pathParams(common.MaxCapacityKey, capacity)},
+	require.Zero(t, fixedFieldBytes(nil))
+	require.Zero(t, fixedFieldBytes(&schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector}), "no dimension")
+	for _, dataType := range []schemapb.DataType{
+		schemapb.DataType_VarChar, schemapb.DataType_Array, schemapb.DataType_JSON, schemapb.DataType_Geometry, schemapb.DataType_Text,
+		schemapb.DataType_SparseFloatVector, schemapb.DataType_ArrayOfVector,
 	} {
-		require.Zero(t, maxFieldBytes(field), field)
+		require.Zero(t, fixedFieldBytes(&schemapb.FieldSchema{
+			DataType: dataType, ElementType: schemapb.DataType_Int64,
+			TypeParams: pathParams(common.DimKey, 16, common.MaxLengthKey, 1, common.MaxCapacityKey, 1),
+		}), dataType)
 	}
 }
 
@@ -173,44 +121,41 @@ func TestFitsOneChunk(t *testing.T) {
 		rows   int64
 		want   bool
 	}{
-		{"primary key only", nil, chunk / 40, true},
-		{"primary key beyond a chunk", nil, chunk/40 + 1, false},
-		{"widest VARCHAR", []int64{101}, 3, true},
-		{"more widest VARCHAR", []int64{101}, 4, false},
-		{"vectors", []int64{102}, 84, true},
-		{"more vectors", []int64{102}, 85, false},
-		{"struct sub-field", []int64{106}, chunk / (40 + 518), true},
-		{"more struct sub-field rows", []int64{106}, chunk/(40+518) + 1, false},
-		{"repeated field", []int64{102, 102, 102}, 84, true},
-		{"dynamic field", []int64{103}, 1, false},
-		{"unknown field", []int64{104}, 1, false},
-		{"system field", []int64{common.TimeStampField}, 10, true},
-		{"unlimited", nil, typeutil.Unlimited, false},
-		{"unknown rows", nil, 0, false},
-		{"more rows than bytes", nil, math.MaxInt64, false},
+		{"primary key only", []int64{100}, chunk / 48, true},
+		{"primary key beyond a chunk", []int64{100}, chunk/48 + 1, false},
+		{"vectors", []int64{100, 102}, 84, true},
+		{"more vectors", []int64{100, 102}, 85, false},
+		{"repeated field", []int64{100, 102, 102, 102}, 84, true},
+		{"VARCHAR", []int64{100, 101}, 1, false},
+		{"dynamic field", []int64{100, 103}, 1, false},
+		{"struct sub-field", []int64{100, 106}, 1, false},
+		{"unknown field", []int64{100, 104}, 1, false},
+		{"system field", []int64{100, common.TimeStampField}, 10, true},
+		{"unlimited", []int64{100}, typeutil.Unlimited, false},
+		{"unknown rows", []int64{100}, 0, false},
+		{"more rows than bytes", []int64{100}, math.MaxInt64, false},
 	} {
 		require.Equal(t, tc.want, fitsOneChunk(schema, tc.fields, tc.rows, chunk), tc.name)
 	}
-	require.False(t, fitsOneChunk(&schemapb.CollectionSchema{}, nil, 1, chunk), "no primary key")
 
-	quota := &paramtable.Get().QuotaConfig.MaxOutputSize
-	defer func() { require.NoError(t, paramtable.Get().Reset(quota.Key)) }()
-	require.NoError(t, paramtable.Get().Save(quota.Key, "400"))
-	require.True(t, fitsOneChunk(schema, nil, 10, chunk))
-	require.False(t, fitsOneChunk(schema, nil, 11, chunk), "the output quota may reject it")
+	savePathQuota(t, 480)
+	require.True(t, fitsOneChunk(schema, []int64{100}, 10, chunk))
+	require.False(t, fitsOneChunk(schema, []int64{100}, 11, chunk), "the output quota may reject it")
 
 	external := proto.CloneOf(schema)
 	external.Fields[1].ExternalField = "source"
-	require.False(t, fitsOneChunk(external, nil, 1, chunk), "declared limits are not enforced")
+	require.False(t, fitsOneChunk(external, []int64{100}, 1, chunk))
 }
 
 func TestResultFitsOneChunk(t *testing.T) {
 	schema := mustNewSchemaInfo(pathSchema())
-	const key, label = 8 + rowOverheadBytes, 64 + 1
+	varcharKey := pathSchema()
+	varcharKey.Fields[0].DataType, varcharKey.Fields[0].TypeParams = schemapb.DataType_VarChar, pathParams(common.MaxLengthKey, 8)
+	const key, price = 8 + rowOverheadBytes, 8 + 1
 	search := func(edit func(*SearchTask)) bool {
-		task := &SearchTask{schema: schema, SearchRequest: &internalpb.SearchRequest{Nq: 2, Topk: 10, GroupByFieldId: -1, GroupSize: 1, OutputFieldsId: []int64{102}}}
+		task := &SearchTask{schema: schema, SearchRequest: &internalpb.SearchRequest{Nq: 2, Topk: 10, GroupByFieldId: -1, GroupSize: 1, OutputFieldsId: []int64{105}}}
 		edit(task)
-		return task.resultFitsOneChunk(2 * 10 * (key + 8 + label))
+		return task.resultFitsOneChunk(2 * 10 * (key + price))
 	}
 	subs := func(n int) []*internalpb.SubSearchRequest {
 		return slices.Repeat([]*internalpb.SubSearchRequest{{Nq: 1, Topk: 10, GroupSize: 1}}, n)
@@ -219,8 +164,9 @@ func TestResultFitsOneChunk(t *testing.T) {
 	require.False(t, search(func(task *SearchTask) { task.Nq++ }))
 	require.False(t, search(func(task *SearchTask) { task.Topk++ }))
 	require.False(t, search(func(task *SearchTask) { task.OutputFieldsId = append(task.OutputFieldsId, 101) }))
-	require.True(t, search(func(task *SearchTask) { task.OutputFieldsId = append(task.OutputFieldsId, 100) }), "the key column counts once")
+	require.False(t, search(func(task *SearchTask) { task.OutputFieldsId = []int64{102} }))
 	require.True(t, search(func(task *SearchTask) { task.OutputFieldsId, task.needRequery = []int64{101, 102}, true }))
+	require.False(t, search(func(task *SearchTask) { task.schema, task.needRequery = mustNewSchemaInfo(varcharKey), true }))
 	require.False(t, search(func(task *SearchTask) { task.rerankMeta = &funcScoreRerankMeta{inputFieldIDs: []int64{101}} }))
 	require.True(t, search(func(task *SearchTask) { task.IsAdvanced, task.SubReqs = true, subs(2) }))
 	require.False(t, search(func(task *SearchTask) { task.IsAdvanced, task.SubReqs = true, subs(3) }), "one worker returns all sub-results together")
@@ -233,35 +179,34 @@ func TestResultFitsOneChunk(t *testing.T) {
 		}))
 	}
 
-	query := func(edit func(*QueryTask)) bool {
-		task := &QueryTask{schema: schema, RetrieveRequest: &internalpb.RetrieveRequest{Limit: 10, OutputFieldsId: []int64{102, common.TimeStampField}}}
+	query := func(expr string, output string, params queryParams, edit func(*QueryTask)) bool {
+		task := pathQueryTask(t, schema, nil, expr, params, output)
 		edit(task)
-		return task.resultFitsOneChunk(10 * (key + label))
+		return task.resultFitsOneChunk(10 * (key + price))
 	}
-	aggregates := func(op planpb.AggregateOp, field int64, n int) []*planpb.Aggregate {
-		return slices.Repeat([]*planpb.Aggregate{{Op: op, FieldId: field}}, n)
-	}
-	require.True(t, query(func(*QueryTask) {}))
-	require.False(t, query(func(task *QueryTask) { task.Limit++ }))
-	require.False(t, query(func(task *QueryTask) { task.Limit = typeutil.Unlimited }))
-	require.True(t, query(func(task *QueryTask) { task.Limit, task.plan = typeutil.Unlimited, pathKeysPlan(10, true) }))
-	require.False(t, query(func(task *QueryTask) { task.Limit, task.plan = typeutil.Unlimited, pathKeysPlan(11, true) }))
-	require.False(t, query(func(task *QueryTask) { task.Limit, task.plan = typeutil.Unlimited, pathKeysPlan(10, false) }))
-	require.True(t, query(func(task *QueryTask) {
-		task.Limit, task.Aggregates = typeutil.Unlimited, aggregates(planpb.AggregateOp_count, 0, 1)
-	}))
-	require.True(t, query(func(task *QueryTask) { task.Aggregates = aggregates(planpb.AggregateOp_max, 102, 10) }))
-	require.False(t, query(func(task *QueryTask) { task.Aggregates = aggregates(planpb.AggregateOp_max, 102, 11) }))
-	require.False(t, query(func(task *QueryTask) {
-		task.Aggregates, task.GroupByFieldIds = aggregates(planpb.AggregateOp_count, 0, 1), []int64{101}
-	}))
-	require.False(t, query(func(task *QueryTask) {
-		task.request = &milvuspb.QueryRequest{FunctionChains: []*schemapb.FunctionChain{{}}}
-	}), "computed columns have no limit")
-	require.False(t, query(func(task *QueryTask) {
-		task.plan = pathKeysPlan(1, true)
+	same := func(*QueryTask) {}
+	page := func(limit int64) queryParams { return queryParams{limit: limit} }
+	require.True(t, query("pk > 0", "price", page(10), same))
+	require.False(t, query("pk > 0", "price", page(11), same))
+	require.False(t, query("pk > 0", "label", page(1), same))
+	require.False(t, query("pk > 0", "price", page(typeutil.Unlimited), same))
+	require.True(t, query("pk in [1,2,3,4,5,6,7,8,9,10]", "price", page(typeutil.Unlimited), same))
+	require.False(t, query("pk in [1,2,3,4,5,6,7,8,9,10,11]", "price", page(typeutil.Unlimited), same))
+	require.False(t, query("rank in [1,2]", "price", page(typeutil.Unlimited), same))
+	require.True(t, query("pk > 0", "price", queryParams{limit: 10, orderByFields: []string{"price"}}, same))
+	require.False(t, query("pk > 0", "price", queryParams{limit: 10, orderByFields: []string{"rank"}}, same))
+	require.False(t, query("pk > 0", "price", queryParams{limit: 1, orderByFields: []string{"label"}}, same))
+	require.True(t, query("pk > 0", "price", queryParams{limit: 10, reduceType: reduce.IReduceInOrder}, same))
+	require.False(t, query("pk > 0", "price", queryParams{limit: 1, reduceType: reduce.IReduceInOrderForBest}, same))
+	require.True(t, query("pk > 0", "count(*)", page(typeutil.Unlimited), func(task *QueryTask) { task.schema = mustNewSchemaInfo(varcharKey) }))
+	require.True(t, query("pk > 0", "max(price)", page(typeutil.Unlimited), same))
+	require.False(t, query("pk > 0", "max(label)", page(typeutil.Unlimited), same))
+	require.False(t, query("pk > 0", "count(*)", queryParams{limit: 1, groupByFields: []string{"rank"}}, same))
+	require.False(t, query("pk > 0", "price", page(1), func(task *QueryTask) { task.request.FunctionChains = []*schemapb.FunctionChain{{}} }), "computed columns have no limit")
+	require.False(t, query("pk > 0", "price", page(1), func(task *QueryTask) {
 		task.plan.GetQuery().Predicates = &planpb.Expr{Expr: &planpb.Expr_ElementFilterExpr{ElementFilterExpr: &planpb.ElementFilterExpr{}}}
 	}), "the limit counts elements, and each row lists its matches")
+	require.False(t, query("pk > 0", "price", page(1), func(task *QueryTask) { task.plan = nil }))
 }
 
 func pathSchema() *schemapb.CollectionSchema {
@@ -274,14 +219,8 @@ func pathSchema() *schemapb.CollectionSchema {
 			FieldID: 104, Name: "tags", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, Nullable: true,
 			TypeParams: pathParams(common.MaxLengthKey, 32, common.MaxCapacityKey, 8),
 		},
+		{FieldID: 105, Name: "price", DataType: schemapb.DataType_Double, Nullable: true},
 	}}
-}
-
-// pathKeysPlan filters by n values, which only bound the rows of a primary key.
-func pathKeysPlan(n int, primaryKey bool) *planpb.PlanNode {
-	return &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{Predicates: &planpb.Expr{Expr: &planpb.Expr_TermExpr{
-		TermExpr: &planpb.TermExpr{ColumnInfo: &planpb.ColumnInfo{IsPrimaryKey: primaryKey}, Values: make([]*planpb.GenericValue, n)},
-	}}}}}
 }
 
 // pathWorkers serves complete worker results over either worker RPC, the way
@@ -399,34 +338,31 @@ func pathRows(rng *rand.Rand, shard int, limit int64) []int64 {
 	return ids
 }
 
+// pathFields returns the fixed-width columns.
 func pathFields(ids []int64) []*schemapb.FieldData {
-	rank := &schemapb.LongArray{}
-	label := &schemapb.StringArray{}
-	pk := &schemapb.LongArray{Data: slices.Clone(ids)}
+	rank, price := &schemapb.LongArray{}, &schemapb.DoubleArray{}
 	var valid []bool
 	for _, id := range ids {
 		rank.Data = append(rank.Data, id%7)
 		valid = append(valid, id%5 != 0)
-		if id%5 == 0 {
-			label.Data = append(label.Data, "")
-		} else {
-			label.Data = append(label.Data, fmt.Sprintf("label-%d", id))
-		}
+		price.Data = append(price.Data, float64(id%5))
 	}
 	long := func(field int64, data *schemapb.LongArray) *schemapb.FieldData {
 		return &schemapb.FieldData{FieldId: field, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: data}}}}
 	}
-	return []*schemapb.FieldData{long(100, pk), long(101, rank), {
-		FieldId: 102, Type: schemapb.DataType_VarChar, ValidData: valid,
-		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: label}}},
+	return []*schemapb.FieldData{long(100, &schemapb.LongArray{Data: slices.Clone(ids)}), long(101, rank), {
+		FieldId: 105, Type: schemapb.DataType_Double, ValidData: valid,
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_DoubleData{DoubleData: price}}},
 	}}
 }
 
-// pathWideFields returns the columns that pathFields leaves out of the benchmark.
+// pathWideFields returns the variable-width columns.
 func pathWideFields(ids []int64) []*schemapb.FieldData {
-	body, tags := &schemapb.StringArray{}, &schemapb.ArrayArray{ElementType: schemapb.DataType_VarChar}
-	var valid []bool
+	label, body, tags := &schemapb.StringArray{}, &schemapb.StringArray{}, &schemapb.ArrayArray{ElementType: schemapb.DataType_VarChar}
+	var labelValid, valid []bool
 	for _, id := range ids {
+		labelValid = append(labelValid, id%5 != 0)
+		label.Data = append(label.Data, strings.Repeat("l", int(id%5)))
 		body.Data = append(body.Data, strings.Repeat(string(rune('a'+id%26)), int(id%5)*512))
 		row := &schemapb.StringArray{}
 		if id%3 != 0 {
@@ -436,6 +372,9 @@ func pathWideFields(ids []int64) []*schemapb.FieldData {
 		tags.Data = append(tags.Data, &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: row}})
 	}
 	return []*schemapb.FieldData{{
+		FieldId: 102, Type: schemapb.DataType_VarChar, ValidData: labelValid,
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: label}}},
+	}, {
 		FieldId: 103, Type: schemapb.DataType_VarChar,
 		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: body}}},
 	}, {
@@ -568,6 +507,21 @@ func pathSearchTask(ctx context.Context, schema *schemaInfo, client queryclient.
 	return task
 }
 
+// pathQueryTask compiles a request the way PreExecute does.
+func pathQueryTask(t *testing.T, schema *schemaInfo, client queryclient.Client, expr string, params queryParams, outputs ...string) *QueryTask {
+	t.Helper()
+	task := &QueryTask{
+		ctx: t.Context(), schema: schema, viewQueryClient: client, queryParams: &params,
+		request:         &milvuspb.QueryRequest{Expr: expr, OutputFields: outputs},
+		RetrieveRequest: &internalpb.RetrieveRequest{Base: commonpbutil.NewMsgBase(), Limit: params.limit, ReduceType: int32(params.reduceType)},
+	}
+	if params.limit != typeutil.Unlimited {
+		task.Limit += params.offset
+	}
+	require.NoError(t, task.createPlan(task.ctx))
+	return task
+}
+
 func runPathSearch(task *SearchTask) pathOutput {
 	if err := task.Execute(task.ctx); err != nil {
 		return pathOutput{code: merr.Code(err)}
@@ -585,13 +539,15 @@ func runPathQuery(task *QueryTask) pathOutput {
 	if err := task.PostExecute(task.ctx); err != nil {
 		return pathOutput{code: merr.Code(err)}
 	}
+	// createPlan collects the outputs from a set, so their order is random.
+	slices.Sort(task.result.OutputFields)
+	slices.SortFunc(task.result.FieldsData, func(a, b *schemapb.FieldData) int { return int(a.GetFieldId() - b.GetFieldId()) })
 	return pathOutput{response: task.result, metadata: []any{task.allQueryCnt, task.storageCost}}
 }
 
 // TestSmallSearchMatchesStreaming compares complete responses and metadata of
 // the same worker results on both paths.
 func TestSmallSearchMatchesStreaming(t *testing.T) {
-	outputs := []string{"rank", "label", "body", "tags"}
 	for _, hybrid := range []bool{false, true} {
 		for seed := int64(0); seed < 100; seed++ {
 			t.Run(fmt.Sprintf("hybrid=%t/%d", hybrid, seed), func(t *testing.T) {
@@ -601,11 +557,16 @@ func TestSmallSearchMatchesStreaming(t *testing.T) {
 				metrics := []string{"IP", "L2", "COSINE"}
 				metric := metrics[rng.Intn(3)]
 				elements := !hybrid && rng.Intn(3) == 0
+				outputs, fieldIDs := []string{"rank", "price"}, []int64{101, 105}
+				wide := rng.Intn(3) == 0
+				if wide {
+					outputs, fieldIDs = append(outputs, "label", "body", "tags"), append(fieldIDs, 102, 103, 104)
+				}
 				subs := 1
 				if hybrid {
 					subs = 2 + rng.Intn(2)
 				}
-				request := &internalpb.SearchRequest{Nq: nq, Topk: topK, Offset: offset, MetricType: metric, OutputFieldsId: []int64{101, 102, 103, 104}}
+				request := &internalpb.SearchRequest{Nq: nq, Topk: topK, Offset: offset, MetricType: metric, OutputFieldsId: fieldIDs}
 				if hybrid {
 					request.IsAdvanced, request.Topk, request.Offset, request.MetricType = true, 0, 0, ""
 					for i := 0; i < subs; i++ {
@@ -627,7 +588,9 @@ func TestSmallSearchMatchesStreaming(t *testing.T) {
 							}
 							result := pathSearchResult(rng, rows, resultTopK, resultMetric)
 							ids := result.ResultData.GetIds().GetIntId().GetData()
-							result.ResultData.FieldsData = append(result.ResultData.FieldsData, pathWideFields(ids)...)
+							if wide {
+								result.ResultData.FieldsData = append(result.ResultData.FieldsData, pathWideFields(ids)...)
+							}
 							if elements {
 								result.ResultData.ElementIndices = &schemapb.LongArray{}
 								for range ids {
@@ -647,7 +610,7 @@ func TestSmallSearchMatchesStreaming(t *testing.T) {
 				}
 				batch, stream, output, routed := runPathModes(t, workers, run)
 				require.Zero(t, stream.code)
-				require.True(t, routed)
+				require.Equal(t, !wide, routed)
 				requireSamePathOutput(t, stream, output)
 				requireSamePathOutput(t, stream, batch)
 
@@ -662,7 +625,6 @@ func TestSmallSearchMatchesStreaming(t *testing.T) {
 }
 
 func TestSmallQueryMatchesStreaming(t *testing.T) {
-	outputs := []string{"pk", "rank", "label", "body", "tags"}
 	for _, kind := range []string{"page", "lookup", "order_by", "iterator", "iterator_for_best"} {
 		for seed := int64(0); seed < 60; seed++ {
 			t.Run(fmt.Sprintf("%s/%d", kind, seed), func(t *testing.T) {
@@ -675,6 +637,14 @@ func TestSmallQueryMatchesStreaming(t *testing.T) {
 				case "iterator_for_best":
 					mode, offset = reduce.IReduceInOrderForBest, 0
 				}
+				outputs := []string{"pk", "price"}
+				projected, wide := rng.Intn(2) == 0, rng.Intn(3) == 0
+				if projected { // ORDER BY returns this column in any case.
+					outputs = append(outputs, "rank")
+				}
+				if wide {
+					outputs = append(outputs, "label", "body", "tags")
+				}
 				workers := &pathWorkers{nodes: 3, queries: make(map[string]*internalpb.RetrieveResults)}
 				for shard, channel := range pathChannels {
 					for node := int64(0); node < workers.nodes; node++ {
@@ -685,13 +655,16 @@ func TestSmallQueryMatchesStreaming(t *testing.T) {
 							}
 							return int(a - b)
 						})
-						more := kind != "lookup" && len(ids) > int(limit+offset)
+						more := kind != "lookup" && kind != "iterator_for_best" && len(ids) > int(limit+offset)
 						if more {
 							ids = ids[:limit+offset]
 						}
 						result := pathQueryResult(ids, 1+node)
-						if len(ids) > 0 {
+						if len(ids) > 0 && wide {
 							result.FieldsData = append(result.FieldsData, pathWideFields(ids)...)
+						}
+						if !projected && kind != "order_by" {
+							result.FieldsData = slices.DeleteFunc(result.FieldsData, func(field *schemapb.FieldData) bool { return field.GetFieldId() == 101 })
 						}
 						result.HasMoreResult = more
 						result.ScannedRemoteBytes, result.ScannedTotalBytes = rng.Int63n(100), rng.Int63n(100)
@@ -699,25 +672,20 @@ func TestSmallQueryMatchesStreaming(t *testing.T) {
 					}
 				}
 				run := func(client queryclient.Client) pathOutput {
-					task := &QueryTask{
-						ctx: t.Context(), schema: mustNewSchemaInfo(pathSchema()), viewQueryClient: client, request: &milvuspb.QueryRequest{},
-						RetrieveRequest: &internalpb.RetrieveRequest{
-							Base: commonpbutil.NewMsgBase(), Limit: limit + offset, ReduceType: int32(mode), OutputFieldsId: []int64{100, 101, 102, 103, 104, common.TimeStampField},
-						},
-						queryParams:      &queryParams{limit: limit, offset: offset, reduceType: mode, isIterator: mode != reduce.IReduceNoOrder},
-						userOutputFields: outputs, translatedOutputFields: outputs,
-					}
+					expr, params := "pk >= 0", queryParams{limit: limit, offset: offset, reduceType: mode, isIterator: mode != reduce.IReduceNoOrder}
 					switch kind {
 					case "lookup":
-						task.Limit, task.queryParams.limit, task.queryParams.offset, task.plan = typeutil.Unlimited, typeutil.Unlimited, 0, pathKeysPlan(80, true)
+						keys := strings.Trim(strings.Join(strings.Fields(fmt.Sprint(rng.Perm(80))), ","), "[]")
+						expr, params.limit, params.offset = "pk in ["+keys+"]", typeutil.Unlimited, 0
 					case "order_by":
-						task.OrderByFields = []*planpb.OrderByField{{FieldId: 101, Ascending: true}}
+						params.orderByFields = []string{"rank"}
 					}
+					task := pathQueryTask(t, mustNewSchemaInfo(pathSchema()), client, expr, params, outputs...)
 					return runPathQuery(task)
 				}
 				batch, stream, output, routed := runPathModes(t, workers, run)
 				require.Zero(t, stream.code)
-				require.True(t, routed)
+				require.Equal(t, !wide && kind != "iterator_for_best", routed)
 				requireSamePathOutput(t, stream, output)
 				requireSamePathOutput(t, stream, batch)
 
@@ -733,9 +701,7 @@ func TestSmallQueryMatchesStreaming(t *testing.T) {
 // from, or depends on a detail shared with, the Streaming Reduce result.
 func TestDefaultPathMatchesStreaming(t *testing.T) {
 	const limit = -math.MaxFloat32
-	wide := pathSchema()
-	wide.Fields[2].TypeParams = pathParams(common.MaxLengthKey, 65535)
-	wide.Fields[4].TypeParams = pathParams(common.MaxLengthKey, 1024, common.MaxCapacityKey, 1024)
+	schema := mustNewSchemaInfo(pathSchema())
 	longColumn := func(field int64, values []int64) *schemapb.FieldData {
 		return &schemapb.FieldData{FieldId: field, Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
 			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}},
@@ -751,6 +717,14 @@ func TestDefaultPathMatchesStreaming(t *testing.T) {
 		return &schemapb.FieldData{FieldId: 104, Type: schemapb.DataType_Array, ValidData: slices.Repeat([]bool{true}, rows), Field: &schemapb.FieldData_Scalars{
 			Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{Data: slices.Repeat([]*schemapb.ScalarField{row}, rows), ElementType: schemapb.DataType_VarChar}}},
 		}}
+	}
+	// Rows of 4 KiB that were written before the limits were lowered to those of
+	// the schema.
+	longColumns := map[string]func(int) *schemapb.FieldData{
+		"label": func(rows int) *schemapb.FieldData {
+			return stringColumn(102, slices.Repeat([]string{strings.Repeat("x", 4096)}, rows)...)
+		},
+		"tags": arrayColumn,
 	}
 	hits := func(topK int64, ids []int64, scores []float32, fields ...*schemapb.FieldData) *internalpb.SearchResults {
 		data := &schemapb.SearchResultData{NumQueries: 1, TopK: topK, Topks: []int64{int64(len(ids))}, Ids: &schemapb.IDs{}, Scores: scores}
@@ -783,7 +757,7 @@ func TestDefaultPathMatchesStreaming(t *testing.T) {
 			pathWorkerKey(pathChannels[1], 1): {hits(2, nil, nil)},
 		}}
 		_, stream, output, routed := runPathModes(t, workers, func(client queryclient.Client) pathOutput {
-			return runPathSearch(pathSearchTask(t.Context(), mustNewSchemaInfo(wide), client, &internalpb.SearchRequest{Nq: 1, Topk: 2, MetricType: "IP"}, 2, 0))
+			return runPathSearch(pathSearchTask(t.Context(), schema, client, &internalpb.SearchRequest{Nq: 1, Topk: 2, MetricType: "IP"}, 2, 0))
 		})
 		require.True(t, routed)
 		require.Equal(t, []int64{1, 2}, output.response.(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
@@ -799,7 +773,7 @@ func TestDefaultPathMatchesStreaming(t *testing.T) {
 		}
 		for range 20 { // The order of an unordered set varies between runs.
 			_, stream, output, routed := runPathModes(t, workers, func(client queryclient.Client) pathOutput {
-				return runPathSearch(pathSearchTask(t.Context(), mustNewSchemaInfo(wide), client, request, 1, 0))
+				return runPathSearch(pathSearchTask(t.Context(), schema, client, request, 1, 0))
 			})
 			require.False(t, routed)
 			require.Equal(t, []int64{2}, stream.response.(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
@@ -814,7 +788,7 @@ func TestDefaultPathMatchesStreaming(t *testing.T) {
 		}}
 		for range 20 {
 			batch, stream, output, routed := runPathModes(t, workers, func(client queryclient.Client) pathOutput {
-				return runPathSearch(pathSearchTask(t.Context(), mustNewSchemaInfo(wide), client, &internalpb.SearchRequest{Nq: 1, Topk: 1, MetricType: "IP", OutputFieldsId: []int64{101}}, 1, 0, "rank"))
+				return runPathSearch(pathSearchTask(t.Context(), schema, client, &internalpb.SearchRequest{Nq: 1, Topk: 1, MetricType: "IP", OutputFieldsId: []int64{101}}, 1, 0, "rank"))
 			})
 			require.True(t, routed)
 			requireSamePathOutput(t, stream, output)
@@ -822,45 +796,62 @@ func TestDefaultPathMatchesStreaming(t *testing.T) {
 		}
 	})
 
-	t.Run("quota counts all Query shards together", func(t *testing.T) {
-		savePathQuota(t, 100_000)
-		workers := &pathWorkers{nodes: 1, queries: make(map[string]*internalpb.RetrieveResults)}
-		for shard, key := range []string{first, second} {
-			result := pathQueryResult(sequence(int64(shard), 20), 1)
-			result.FieldsData = append(result.FieldsData, arrayColumn(20))
-			workers.queries[key] = result
-		}
-		_, stream, output, _ := runPathModes(t, workers, func(client queryclient.Client) pathOutput {
-			return runPathQuery(&QueryTask{
-				ctx: t.Context(), schema: mustNewSchemaInfo(wide), viewQueryClient: client, request: &milvuspb.QueryRequest{},
-				RetrieveRequest: &internalpb.RetrieveRequest{Base: commonpbutil.NewMsgBase(), Limit: 40, OutputFieldsId: []int64{100, 104, common.TimeStampField}},
-				queryParams:     &queryParams{limit: 40}, userOutputFields: []string{"pk", "tags"}, translatedOutputFields: []string{"pk", "tags"},
-			})
-		})
-		require.Equal(t, merr.Code(merr.ErrParameterInvalid), output.code)
-		requireSamePathOutput(t, stream, output)
-	})
-
-	t.Run("quota skips Search rows before the page", func(t *testing.T) {
-		savePathQuota(t, 100_000)
-		scores := func(first float32) (scores []float32) {
-			for i := range 20 {
-				scores = append(scores, first-float32(i))
+	for output, column := range longColumns {
+		t.Run("quota counts all Query shards together/"+output, func(t *testing.T) {
+			savePathQuota(t, 100_000)
+			workers := &pathWorkers{nodes: 1, queries: make(map[string]*internalpb.RetrieveResults)}
+			for shard, key := range []string{first, second} {
+				ids := sequence(int64(shard), 20)
+				result := pathQueryResult(ids, 1)
+				result.FieldsData = []*schemapb.FieldData{longColumn(100, ids), column(20), result.FieldsData[len(result.FieldsData)-1]}
+				workers.queries[key] = result
 			}
-			return scores
-		}
-		workers := &pathWorkers{nodes: 2, searches: map[string][]*internalpb.SearchResults{
-			first:                             {hits(40, sequence(0, 20), scores(100), arrayColumn(20))},
-			otherNode:                         {hits(40, sequence(1, 20), scores(50), arrayColumn(20))},
-			second:                            {hits(40, nil, nil)},
-			pathWorkerKey(pathChannels[1], 1): {hits(40, nil, nil)},
-		}}
-		_, stream, output, _ := runPathModes(t, workers, func(client queryclient.Client) pathOutput {
-			return runPathSearch(pathSearchTask(t.Context(), mustNewSchemaInfo(wide), client, &internalpb.SearchRequest{Nq: 1, Topk: 40, Offset: 39, MetricType: "IP", OutputFieldsId: []int64{104}}, 1, 39, "tags"))
+			for name, params := range map[string]queryParams{"pk": {limit: 40, orderByFields: []string{output}}, output: {limit: 40}} {
+				if name == "pk" && output == "tags" {
+					continue // ARRAY is not sortable.
+				}
+				_, stream, got, _ := runPathModes(t, workers, func(client queryclient.Client) pathOutput {
+					return runPathQuery(pathQueryTask(t, schema, client, "pk >= 0", params, name))
+				})
+				require.Equal(t, merr.Code(merr.ErrParameterInvalid), got.code, name)
+				requireSamePathOutput(t, stream, got)
+			}
 		})
-		require.Zero(t, output.code)
-		require.Equal(t, []int64{39}, output.response.(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
-		requireSamePathOutput(t, stream, output)
+
+		t.Run("quota skips Search rows before the page/"+output, func(t *testing.T) {
+			savePathQuota(t, 100_000)
+			scores := func(first float32) (scores []float32) {
+				for i := range 20 {
+					scores = append(scores, first-float32(i))
+				}
+				return scores
+			}
+			workers := &pathWorkers{nodes: 2, searches: map[string][]*internalpb.SearchResults{
+				first:                             {hits(40, sequence(0, 20), scores(100), column(20))},
+				otherNode:                         {hits(40, sequence(1, 20), scores(50), column(20))},
+				second:                            {hits(40, nil, nil)},
+				pathWorkerKey(pathChannels[1], 1): {hits(40, nil, nil)},
+			}}
+			fieldID := column(1).GetFieldId()
+			_, stream, got, _ := runPathModes(t, workers, func(client queryclient.Client) pathOutput {
+				return runPathSearch(pathSearchTask(t.Context(), schema, client, &internalpb.SearchRequest{Nq: 1, Topk: 40, Offset: 39, MetricType: "IP", OutputFieldsId: []int64{fieldID}}, 1, 39, output))
+			})
+			require.Zero(t, got.code)
+			require.Equal(t, []int64{39}, got.response.(*milvuspb.SearchResults).GetResults().GetIds().GetIntId().GetData())
+			requireSamePathOutput(t, stream, got)
+		})
+	}
+
+	t.Run("iterator returns more rows than its page", func(t *testing.T) {
+		workers := &pathWorkers{nodes: 1, queries: map[string]*internalpb.RetrieveResults{
+			first: pathQueryResult(sequence(0, 20_000), 1), second: pathQueryResult(sequence(1, 20_000), 1),
+		}}
+		require.Greater(t, proto.Size(workers.queries[first]), paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt())
+		params := queryParams{limit: 1000, isIterator: true, reduceType: reduce.IReduceInOrderForBest}
+		task := pathQueryTask(t, schema, newPathClient(workers, workers), "pk >= 0", params, "pk", "rank", "price")
+		defer task.viewQueryClient.Close()
+		require.Zero(t, runPathQuery(task).code)
+		require.Zero(t, workers.batch.Load(), "the page does not limit the rows of a worker")
 	})
 
 	t.Run("quota counts Search group values", func(t *testing.T) {
@@ -871,7 +862,7 @@ func TestDefaultPathMatchesStreaming(t *testing.T) {
 		}}
 		_, stream, output, _ := runPathModes(t, workers, func(client queryclient.Client) pathOutput {
 			request := &internalpb.SearchRequest{Nq: 1, Topk: 1, MetricType: "IP", GroupByFieldId: 102, GroupByFieldIds: []int64{102}, GroupSize: 1}
-			return runPathSearch(pathSearchTask(t.Context(), mustNewSchemaInfo(wide), client, request, 1, 0))
+			return runPathSearch(pathSearchTask(t.Context(), schema, client, request, 1, 0))
 		})
 		require.Equal(t, merr.Code(merr.ErrParameterInvalid), output.code)
 		requireSamePathOutput(t, stream, output)

@@ -158,10 +158,11 @@ func BenchmarkSmallResult(b *testing.B) {
 		return merr.Combine(task.Execute(task.ctx), task.PostExecute(task.ctx))
 	}
 	query := func(client queryclient.Client, rows int64) error {
-		outputs := []string{"pk", "rank", "label"}
+		outputs, fieldIDs := []string{"pk", "rank", "price"}, []int64{100, 101, 105, common.TimeStampField}
 		task := &QueryTask{
 			ctx: context.Background(), schema: schema, viewQueryClient: client, request: &milvuspb.QueryRequest{},
-			RetrieveRequest: &internalpb.RetrieveRequest{Base: commonpbutil.NewMsgBase(), Limit: rows, OutputFieldsId: []int64{100, 101, 102, common.TimeStampField}},
+			RetrieveRequest: &internalpb.RetrieveRequest{Base: commonpbutil.NewMsgBase(), Limit: rows, OutputFieldsId: fieldIDs},
+			plan:            &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{Limit: rows}}, OutputFieldIds: fieldIDs},
 			queryParams:     &queryParams{limit: rows}, userOutputFields: outputs, translatedOutputFields: outputs,
 		}
 		return merr.Combine(task.Execute(task.ctx), task.PostExecute(task.ctx))

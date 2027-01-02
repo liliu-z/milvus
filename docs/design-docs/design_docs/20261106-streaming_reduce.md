@@ -142,23 +142,28 @@ result cannot exceed `chunkBytes` or `quotaAndLimits.limits.maxOutputSize`:
 - Rows are at most `nq * topK` for Search (the sum over sub-searches for Hybrid),
   the limit for Query, the number of keys for an unlimited lookup by primary
   keys, or the number of states of a global aggregate.
-- A row has the primary key, rerank input fields, and the output fields unless
-  requery reads them later. Each field counts with the largest value that its
-  schema allows: `max_length` for VARCHAR, and `max_capacity` elements of the
-  largest encoding for ARRAY.
-- Everything without such a limit keeps streaming: other unlimited Query, grouped
-  Search, Hybrid and Query, element-level Query, QueryScan computed columns,
-  external collections, autoID VARCHAR keys, and JSON (with dynamic fields),
-  GEOMETRY, TEXT, sparse vector and nested or vector array fields.
+- A row has the columns that the plan returns: the primary key, rerank inputs,
+  sort keys, the `calc_distance` vector, and the output fields unless requery
+  reads them later. Each must have a fixed width: a number, a Boolean, a timestamp
+  or a dense vector.
+- Everything else keeps streaming: VARCHAR (also as primary key), ARRAY, JSON (with
+  dynamic fields), GEOMETRY, TEXT, sparse vector and vector array columns, grouped
+  Search, Hybrid and Query, other unlimited Query, element-level Query, QueryScan
+  computed columns, external collections, and Query iterators with
+  `reduce_stop_for_best`, whose workers can return more rows than the page.
 
 The limit must be real, not an estimate, because the paths count
 `maxOutputSize` differently: Batch Search counts each shard before pagination,
 and Batch Query does not count the shards together. Below the limit neither path
-can reject a result. Groups stream because Batch orders equal grouped Hybrid
-candidates by arrival and leaves group values out of the quota. Lowering
-`max_length` or `max_capacity` does not rewrite rows, so a longer old row can still
-reach the quota of Batch. Batch Query also rejects a primary key that two
-vchannels return beyond `LIMIT`, which Streaming Reduce does not read.
+can reject a result. `max_length` and `max_capacity` are not such limits. They
+can be lowered while longer rows stay readable, and the schema version does not
+always tell: releases before 2.6.6 lowered `max_length` without a new version, and a
+collection restored from a snapshot or a backup starts at version 0 with the
+source rows. Groups stream because Batch orders equal grouped Hybrid candidates by
+arrival and leaves group values out of the quota.
+
+Batch Query rejects a primary key that two vchannels return beyond `LIMIT`, which
+Streaming Reduce does not read.
 
 ### Limits and Verification
 
