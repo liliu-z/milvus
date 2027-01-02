@@ -67,6 +67,11 @@ uses the request guarantee. Only scalar barriers clip the local snapshot.
 Eventually needs no coverage wait. Explicit Growing and Transform pairs
 require physical scanner progress through both timestamps.
 
+The RW applies the same rule, with its own confirmation pair, to Bounded and
+Eventually requests that carry a guarantee timestamp and are marked `single_read`.
+If the target is not covered it samples the published prefix, as for Strong, instead
+of waiting for coverage. [Query plan](../qviews/query/query_plan.md#bounded-and-eventually-single-reads-use-the-delivered-prefix)
+
 On RW and RO, Phase 1 uses an eligible Up immediately. If only a matching
 Ready is available, the planner can wait for Up. The budget is
 `queryView.readWaitTimeTickMultiplier` (default 4) times `proxy.timeTickInterval`,

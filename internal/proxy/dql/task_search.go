@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -115,6 +116,8 @@ type SearchTask struct {
 	resultSizeInsufficient bool
 	isTopkReduce           bool
 	isRecallEvaluation     bool
+	// singleRead is LegacySearchRequest.SingleRead.
+	singleRead bool
 	// planOnly marks a task that runs PreExecute only, never Execute.
 	// PreExecute then skips embedding the query text through the
 	// collection's model provider; a new PreExecute step that calls a query
@@ -184,6 +187,11 @@ type SearchTask struct {
 // moves each feature counter at most once.
 func (t *SearchTask) SetCountFeatures(v bool) {
 	t.countFeatures = v
+}
+
+// MarkSingleRead states that the user's answer comes from this search alone.
+func (t *SearchTask) MarkSingleRead() {
+	t.singleRead = true
 }
 
 // featureSink is where this task's feature hooks mark, or nil when the task
@@ -1708,6 +1716,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		result, err := legacy.Search(ctx, &queryclient.LegacySearchRequest{
 			Req:                    searchRequest,
 			BarrierMVCC:            t.MvccTimestamp,
+			SingleRead:             t.singleRead,
 			AllowStreaming:         enableReduceStream,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,
 			RetryErrors:            retryErrors,
@@ -1728,6 +1737,13 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		}
 		t.physicalHits = result.Hits
 		if result.Stream == nil && result.SubStreams == nil {
+			if t.singleRead && slices.ContainsFunc(result.Results, (*internalpb.SearchResults).GetIsRecallEvaluation) {
+				// The query hook chose, after planning, to evaluate the recall. Proxy
+				// compares this search with a second one, so it is no single read.
+				t.singleRead = false
+				attempt--
+				continue
+			}
 			for _, searchResult := range result.Results {
 				t.resultBuf.Insert(searchResult)
 			}
@@ -1783,6 +1799,11 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		}
 		if closeErr != nil {
 			return closeErr
+		}
+		if t.singleRead && isRecallEvaluation {
+			t.singleRead = false // As for Batch above.
+			attempt--
+			continue
 		}
 		// Plans can change during pre-output shard retries. Read them only after Close.
 		plans := result.GetPlans()

@@ -394,6 +394,11 @@ message GetQueryPlanRequest {
     bool bypass_handoff = 10;
     // Keep the primary handoff route and omit any mirror plan.
     bool primary_only = 11;
+    // The request reads once: its answer is not combined with that of another,
+    // separately planned read. A Bounded or Eventually read may then use the WAL
+    // prefix that this node has already delivered. Unset, as an older Proxy sends
+    // it, such a read covers every completed write.
+    bool single_read = 12;
 }
 
 message GetMVCCTimestampRequest {

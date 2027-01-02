@@ -469,7 +469,8 @@ For detailed per-node state machine analysis (entry conditions, automatic behavi
 The query client watches StreamingNode sessions for the physical WAL replicas of each PChannel.
 It subscribes to the writer's [directory](query/replica_discovery.md) for locally Up logical QueryView replicas.
 Strong sampling and `GetMVCCTimestamp` use the advertised writer and its term.
-Bounded sampling also goes to the writer. Routing queries to RO replicas is deferred.
+Bounded sampling also goes to the writer, which serves a single read from locally delivered
+data without waiting for a TimeTick when that data covers the guarantee timestamp. Routing queries to RO replicas is deferred.
 The selected endpoint must cover the guarantee timestamp. Growing-segment execution and requery
 stay on the WAL replica that supplied the plan's MVCC. The next shard plan can select a new endpoint after handoff.
 

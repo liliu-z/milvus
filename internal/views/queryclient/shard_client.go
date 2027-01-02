@@ -173,6 +173,7 @@ type ShardSearchRequest struct {
 	Req             *internalpb.SearchRequest
 	MVCC            *viewpb.QueryPlanMVCC
 	BarrierMVCC     uint64
+	SingleRead      bool
 	Reducer         reducer.SearchResultReducer
 	retryErrors     []error
 	setupCtx        context.Context          // Cancels initial shard setup if another vchannel fails.
@@ -186,6 +187,7 @@ type ShardQueryRequest struct {
 	Schema         *schemapb.CollectionSchema
 	MVCC           *viewpb.QueryPlanMVCC
 	BarrierMVCC    uint64
+	SingleRead     bool
 	Reducer        reducer.RetrieveResultReducer
 	retryErrors    []error
 	setupCtx       context.Context          // Cancels initial shard setup if another vchannel fails.
@@ -210,6 +212,7 @@ func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest, adaptive bo
 		consistencyLevel: input.ConsistencyLevel,
 		mvcc:             req.MVCC,
 		barrierMVCC:      req.BarrierMVCC,
+		singleRead:       req.SingleRead,
 		retryErrors:      req.retryErrors,
 		buildPlanReq: func(targetShardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
@@ -331,6 +334,7 @@ func (s *shardViewQueryClient) SearchStreams(
 			consistencyLevel: req.Req.GetConsistencyLevel(),
 			mvcc:             req.MVCC,
 			barrierMVCC:      req.BarrierMVCC,
+			singleRead:       req.SingleRead,
 			retryErrors:      req.retryErrors,
 			retryState:       retry,
 			cancelStreams:    cancelWorkers,
@@ -510,6 +514,7 @@ func (s *shardViewQueryClient) queryParams(req *ShardQueryRequest, adaptive bool
 		consistencyLevel: input.ConsistencyLevel,
 		mvcc:             req.MVCC,
 		barrierMVCC:      req.BarrierMVCC,
+		singleRead:       req.SingleRead,
 		retryErrors:      req.retryErrors,
 		buildPlanReq: func(targetShardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
@@ -615,6 +620,7 @@ func (s *shardViewQueryClient) QueryStream(
 			consistencyLevel: req.Req.GetConsistencyLevel(),
 			mvcc:             req.MVCC,
 			barrierMVCC:      req.BarrierMVCC,
+			singleRead:       req.SingleRead,
 			retryErrors:      req.retryErrors,
 			retryState:       retry,
 			cancelStreams:    cancelWorkers,
@@ -707,6 +713,7 @@ type shardExecParams struct {
 	consistencyLevel commonpb.ConsistencyLevel // Consistency requested when MVCC is not supplied.
 	mvcc             *viewpb.QueryPlanMVCC     // Optional executor snapshot retained by the caller.
 	barrierMVCC      uint64                    // Optional consistency barrier, exclusive with mvcc.
+	singleRead       bool                      // No separately planned read is combined with this one.
 	retryErrors      []error                   // Worker failures from previous whole-Proxy attempts.
 	retryState       *shardRetryState          // Streaming keeps setup and receive retries in one budget.
 	cancelStreams    func()                    // Cancels worker opens in a failed streaming attempt.
@@ -1205,6 +1212,7 @@ func (s *shardViewQueryClient) executeGetQueryPlan(
 			planReq.Mvcc = &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: barrier}
 		} else {
 			planReq.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: params.consistencyLevel}
+			planReq.SingleRead = params.singleRead
 		}
 	}
 	var source *types.PChannelInfoAssigned

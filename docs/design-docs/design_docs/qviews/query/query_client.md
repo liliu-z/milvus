@@ -65,7 +65,10 @@ unsubscribes and wakes waiters before the underlying handler clients shut down.
 TODO: reclaim idle route subscriptions together with Proxy metadata GC.
 
 Phase 1 resolves the current writer through StreamingNode session discovery.
-Strong, Bounded, Session and Eventually sample completed writes on that writer.
+Strong, Bounded, Session and Eventually sample completed writes on that writer. A
+Bounded or Eventually request marked `single_read` accepts the prefix its local
+scanner has delivered when that covers the guarantee timestamp; see
+[query plan](query_plan.md#bounded-and-eventually-single-reads-use-the-delivered-prefix).
 Strong also validates the advertised writer term. Customized queries with an
 effective timestamp B use the same fixed `barrier_mvcc=B` input as iterator
 snapshots. The writer selects the highest Up View matching the request schema

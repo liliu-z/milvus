@@ -369,6 +369,65 @@ var (
 	_ queryreducestream.ReduceStream  = (*fakeLegacyQueryStream)(nil)
 )
 
+// Proxy learns only from the result of a search that the query hook evaluates its
+// recall, which compares it with a second search. It must read again as one of two.
+func TestSearchTaskReadsAgainForRecallEvaluation(t *testing.T) {
+	for _, mode := range []string{"batch", "stream", "hybrid stream"} {
+		for _, singleRead := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/single=%t", mode, singleRead), func(t *testing.T) {
+				legacy := &fakeLegacyQueryClient{} // One attempt only: reading again is not a retry.
+				task := newQueryViewSearchTask(t, legacy, 1)
+				if mode == "batch" {
+					require.NoError(t, paramtable.Get().Save(paramtable.Get().ProxyCfg.EnableReduceStream.Key, "false"))
+				}
+				if mode == "hybrid stream" {
+					task.IsIterator, task.IsAdvanced = false, true
+					task.rerankMeta = &legacyRerankMeta{}
+					task.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 1, SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER}}
+				}
+				if singleRead {
+					task.MarkSingleRead()
+				}
+				var sent []bool
+				legacy.search = func(attempt int) (*queryclient.LegacySearchResult, error) {
+					sent = append(sent, legacy.lastSearchRequest.SingleRead)
+					chunk := newFinalSearchChunk([]int64{int64(attempt)}, []float32{.9}, "channel")
+					chunk.IsRecallEvaluation = true
+					stream := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: chunk}}}
+					switch mode {
+					case "batch":
+						return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{chunk}}, nil
+					case "stream":
+						return &queryclient.LegacySearchResult{Stream: stream}, nil
+					default:
+						return &queryclient.LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{stream}}, nil
+					}
+				}
+				require.NoError(t, task.Execute(t.Context()))
+
+				if singleRead {
+					require.Equal(t, []bool{true, false}, sent)
+				} else {
+					require.Equal(t, []bool{false}, sent)
+				}
+				var ids *schemapb.IDs
+				switch mode {
+				case "batch":
+					results := task.resultBuf.Collect()
+					require.Len(t, results, 1)
+					ids = results[0].GetResultData().GetIds()
+				case "stream":
+					require.True(t, task.IsRecallEvaluation())
+					ids = task.reducedResult.GetResults().GetIds()
+				default:
+					ids = task.reducedSubResults[0].GetResults().GetIds()
+				}
+				require.Equal(t, []int64{int64(len(sent))}, ids.GetIntId().GetData(), "only the last read counts")
+			})
+		}
+	}
+}
+
 func newQueryViewSearchTask(t *testing.T, legacy queryclient.LegacyClient, topK int64) *SearchTask {
 	t.Helper()
 	params := paramtable.Get()
