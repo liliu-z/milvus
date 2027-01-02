@@ -210,12 +210,14 @@ class ProjectNode : public PlanNode {
                 std::vector<FieldId>&& field_ids,
                 std::vector<std::string>&& field_names,
                 std::vector<milvus::DataType>&& field_types,
-                std::vector<PlanNodePtr> sources = std::vector<PlanNodePtr>{})
+                std::vector<PlanNodePtr> sources = std::vector<PlanNodePtr>{},
+                bool pk_ordered = true)
         : PlanNode(id),
           sources_(std::move(sources)),
           field_ids_(std::move(field_ids)),
           output_type_(std::make_shared<RowType>(std::move(field_names),
-                                                 std::move(field_types))) {
+                                                 std::move(field_types))),
+          pk_ordered_(pk_ordered) {
     }
 
     const std::vector<PlanNodePtr>&
@@ -244,10 +246,18 @@ class ProjectNode : public PlanNode {
         return field_ids_;
     }
 
+    // Whether the rows come in primary key order, one per key in a segment.
+    // Otherwise they are all the visible rows, by offset.
+    bool
+    PkOrdered() const {
+        return pk_ordered_;
+    }
+
  private:
     const std::vector<PlanNodePtr> sources_;
     const std::vector<FieldId> field_ids_;
     const RowTypePtr output_type_;
+    const bool pk_ordered_;
 };
 
 class MvccNode : public PlanNode {
