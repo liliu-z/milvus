@@ -2517,7 +2517,21 @@ PhyJsonContainsFilterExpr::ExecArrayContainsForIndexSegmentImpl() {
         -> TargetBitmap {
         std::unordered_set<GetType> elements;
         for (const auto& element : expr_->vals_) {
-            elements.insert(GetValueWithCastNumber<GetType>(element));
+            if constexpr (std::is_integral_v<GetType> &&
+                          !std::is_same_v<GetType, bool>) {
+                // No element equals a literal that GetType cannot hold.
+                bool overflowed = false;
+                const auto value =
+                    GetValueFromProtoWithOverflow<GetType>(element, overflowed);
+                if (!overflowed) {
+                    elements.insert(value);
+                } else if (expr_->op_ ==
+                           proto::plan::JSONContainsExpr_JSONOp_ContainsAll) {
+                    return TargetBitmap(active_count_, false);
+                }
+            } else {
+                elements.insert(GetValueWithCastNumber<GetType>(element));
+            }
         }
         boost::container::vector<GetType> vals(elements.begin(),
                                                elements.end());
