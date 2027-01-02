@@ -137,7 +137,7 @@ func (suite *ResultSuite) TestResult_SelectSearchResultData_int() {
 					nq:            3,
 					qi:            0,
 				},
-				want: -1,
+				want: 1, // Equal scores select the smaller primary key.
 			},
 		}
 		for _, tt := range tests {
