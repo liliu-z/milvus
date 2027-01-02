@@ -105,7 +105,7 @@ requests plan two reads, and Proxy does not set the flag for either:
 - a search by primary key, which first queries the vectors;
 - a `calc_distance` reference expression, which first queries the reference vector;
 - a Search whose params contain `enable_recall_calculation`, at any depth and with any
-  value. The external query hook that reads the key can have Proxy compare the search
+  value, or a unicode escape that could spell it. The external query hook that reads the key can have Proxy compare the search
   with a ground truth search.
 
 `single_read` belongs to the plan request only. The Search or Query request that

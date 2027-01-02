@@ -8691,6 +8691,7 @@ func TestMayEvaluateRecall(t *testing.T) {
 		params(ParamsKey, `{"enable_recall_calculation": true}`),
 		params(ParamsKey, `{"enable_recall_calculation": false}`),
 		params(ParamsKey, `{"params": {"level": 1, "enable_recall_calculation": "true"}}`),
+		params(ParamsKey, `{"enable_recall_\u0063alculation": true}`),
 	} {
 		require.True(t, MayEvaluateRecall(&milvuspb.SearchRequest{SearchParams: kv}), kv)
 		require.True(t, MayEvaluateRecall(&milvuspb.SearchRequest{

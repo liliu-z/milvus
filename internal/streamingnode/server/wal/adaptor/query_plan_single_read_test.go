@@ -213,13 +213,15 @@ func TestOnlySingleReadsUseTheDeliveredPrefix(t *testing.T) {
 		require.NoError(t, merr.CheckRPCCall(rsp, err))
 		require.Empty(t, rsp.GetResults().GetRecalls())
 	}
-	recallSearch := func(t *testing.T, p *proxy.Proxy, level commonpb.ConsistencyLevel, _ uint64) {
-		req := searchRequest(level)
-		req.SearchParams = append(req.SearchParams[:3:3], kv("params", `{"enable_recall_calculation":true}`)...)
-		rsp, err := p.Search(t.Context(), req)
-		require.NoError(t, merr.CheckRPCCall(rsp, err))
-		require.Equal(t, []int64{2}, rsp.GetResults().GetIds().GetIntId().GetData())
-		require.Equal(t, []float32{1}, rsp.GetResults().GetRecalls())
+	recallSearch := func(params string) run {
+		return func(t *testing.T, p *proxy.Proxy, level commonpb.ConsistencyLevel, _ uint64) {
+			req := searchRequest(level)
+			req.SearchParams = append(req.SearchParams[:3:3], kv("params", params)...)
+			rsp, err := p.Search(t.Context(), req)
+			require.NoError(t, merr.CheckRPCCall(rsp, err))
+			require.Equal(t, []int64{2}, rsp.GetResults().GetIds().GetIntId().GetData())
+			require.Equal(t, []float32{1}, rsp.GetResults().GetRecalls())
+		}
 	}
 	query := func(iterator bool, extra ...string) run {
 		return func(t *testing.T, p *proxy.Proxy, level commonpb.ConsistencyLevel, upserted uint64) {
@@ -269,7 +271,9 @@ func TestOnlySingleReadsUseTheDeliveredPrefix(t *testing.T) {
 		}, plans: []singleReadPlan{latest, latest}},
 		{name: "calc_distance", run: query(false, calcDistance...), plans: []singleReadPlan{latest, latest}},
 		{name: "calc_distance in an iterator", run: query(true, calcDistance...), plans: []singleReadPlan{latest, {300, 250, false}}},
-		{name: "search and its ground truth", run: recallSearch, plans: []singleReadPlan{latest, latest}},
+		{name: "search and its ground truth", run: recallSearch(`{"enable_recall_calculation":true}`), plans: []singleReadPlan{latest, latest}},
+		// The filter strategy encodes the params again, which removes the escape before the hook reads them.
+		{name: "escaped recall key", run: recallSearch(`{"enable_recall_\u0063alculation":true,"__auto_in_filter":false}`), plans: []singleReadPlan{latest, latest}},
 	} {
 		for _, level := range []commonpb.ConsistencyLevel{commonpb.ConsistencyLevel_Bounded, commonpb.ConsistencyLevel_Eventually} {
 			t.Run(tc.name+"/"+level.String(), func(t *testing.T) {

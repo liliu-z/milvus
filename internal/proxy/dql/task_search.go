@@ -363,9 +363,11 @@ func IsSearchIteratorRequest(req *milvuspb.SearchRequest) bool {
 
 // MayEvaluateRecall reports whether the search params contain RecallCalculationKey
 // at any depth and with any value. What the value means is up to the query hook.
+// JSON may spell the key with unicode escapes, so any such escape counts as well.
 func MayEvaluateRecall(req *milvuspb.SearchRequest) bool {
 	contains := func(kv *commonpb.KeyValuePair) bool {
-		return kv.GetKey() == RecallCalculationKey || strings.Contains(kv.GetValue(), RecallCalculationKey)
+		return kv.GetKey() == RecallCalculationKey ||
+			strings.Contains(kv.GetValue(), RecallCalculationKey) || strings.Contains(kv.GetValue(), `\u`)
 	}
 	return slices.ContainsFunc(req.GetSearchParams(), contains) ||
 		slices.ContainsFunc(req.GetSubReqs(), func(sub *milvuspb.SubSearchRequest) bool {
