@@ -1794,6 +1794,120 @@ TEST(SortedIndexArtifactTest, BlockedPkBoundaryUsesLatestPassingOffset) {
               std::make_pair(std::vector<int64_t>{1023}, true));
 }
 
+// FindFirstN orders the visible rows alone when there are few of them and
+// walks the keys otherwise. Each density, limit and mask size must return what
+// a scan of the rows returns, in heap memory and in a mapped file.
+template <typename T>
+void
+CheckFirstNAgainstScan(std::string_view name, auto make_key) {
+    constexpr size_t rows = 20011;
+    std::mt19937_64 rng(57889);
+    const auto& backend = ScalarReaderBackends().Get<T>(name);
+    for (const size_t distinct : {size_t{400}, 8 * rows}) {
+        std::vector<owned_t<T>> values;
+        for (size_t row = 0; row < rows; ++row) {
+            values.push_back(make_key(rng() % distinct));
+        }
+        ScalarTestData<T> data(values);
+        for (size_t row = 0; row < rows; row += 1 + rng() % 60) {
+            data.validity.reset(row);
+        }
+        // Rows in increasing key order, for masks that keep the largest keys.
+        std::vector<size_t> by_key(rows);
+        std::iota(by_key.begin(), by_key.end(), 0);
+        std::sort(by_key.begin(), by_key.end(), [&](size_t a, size_t b) {
+            return values[a] < values[b];
+        });
+        auto params = backend.LoadParams({.row_count = rows});
+        params[SCALAR_INDEX_ENGINE_VERSION] = 6;
+        const auto packed =
+            MakePackedArtifactBuffer(BuildRows(data, 6, params));
+        std::vector<IIndexReaderBasePtr> readers;
+        for (const bool mmap : {false, true}) {
+            readers.push_back(OpenSortedRows(packed, params, mmap, mmap)
+                                  ->CreateReader(nullptr));
+        }
+        for (const size_t visible :
+             {0, 1, 2, 30, 150, 300, 1250, 1251, 2501, 2502, 10000, 20011}) {
+            for (const bool largest : {false, true}) {
+                constexpr size_t offset = 3;
+                TargetBitmap mask(rows + 5000, true);
+                auto order = by_key;
+                if (!largest) {
+                    std::shuffle(order.begin(), order.end(), rng);
+                }
+                for (size_t i = 0; i < visible; ++i) {
+                    mask.reset(offset + order[rows - 1 - i]);
+                }
+                // Rows beyond the index are never returned.
+                for (size_t i = offset + rows; i < mask.size(); ++i) {
+                    mask.reset(i);
+                }
+                for (const size_t size : {rows / 2, rows, rows + 4000}) {
+                    const auto view = mask.view(offset, size);
+                    std::map<owned_t<T>, int64_t> latest;
+                    for (size_t row = 0; row < std::min(size, rows); ++row) {
+                        if (data.validity[row] && !view[row]) {
+                            latest[values[row]] = static_cast<int64_t>(row);
+                        }
+                    }
+                    std::vector<int64_t> all;
+                    for (const auto& entry : latest) {
+                        all.push_back(entry.second);
+                    }
+                    const auto keys = static_cast<int64_t>(all.size());
+                    // Some small limit is filled right where a try to walk
+                    // ends, before it can tell whether more keys follow.
+                    std::vector<int64_t> limits{-1, keys - 1, keys, keys + 1};
+                    for (int64_t limit = 0; limit <= 12; ++limit) {
+                        limits.push_back(limit);
+                    }
+                    for (const auto limit : limits) {
+                        SCOPED_TRACE(::testing::Message()
+                                     << distinct << "/" << visible << "/"
+                                     << largest << "/" << size << "/" << limit);
+                        const bool more = limit > 0 && limit < keys;
+                        const std::vector<int64_t> expected(
+                            all.begin(),
+                            more ? all.begin() + limit : all.end());
+                        for (const auto& reader : readers) {
+                            const auto& pk =
+                                dynamic_cast<const IPkLookupReader<T>&>(
+                                    *reader);
+                            ASSERT_EQ(pk.FindFirstN(limit, view),
+                                      std::make_pair(expected, more));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(SortedIndexArtifactTest, FirstNMatchesScanAtAnyDensity) {
+    CheckFirstNAgainstScan<int64_t>("SortedInt64", [](size_t i) {
+        return static_cast<int64_t>(i) * 977 - 1'000'000;
+    });
+    CheckFirstNAgainstScan<std::string_view>("SortedVarchar", [](size_t i) {
+        return "key-" + std::to_string(i * 977);
+    });
+}
+
+TEST(SortedIndexArtifactTest, StringPkStepsCountPostings) {
+    constexpr size_t rows = 1000;
+    SortedStringPostingList frequent;
+    for (size_t row = 1; row < rows; ++row) {
+        frequent.push_back(row);
+    }
+    const sorted_reader_detail::SortedStorageView<std::string_view> view(
+        {SortedStringLayout::FromHeap({"a", "b"}, {frequent, {0}}, rows)});
+    TargetBitmap mask(rows, true);
+    mask.reset(0);
+    EXPECT_TRUE(view.FindFirstN(0, mask.view(), rows - 1).first.empty());
+    EXPECT_EQ(view.FindFirstN(0, mask.view(), rows).first,
+              std::vector<int64_t>{0});
+}
+
 TEST(SortedIndexArtifactTest, BlockedPredicatesMatchLegacyOnInterleavedRows) {
     const size_t rows = 2 * sort_format::kRowsPerBlock + 17;
     std::vector<double> values(rows);

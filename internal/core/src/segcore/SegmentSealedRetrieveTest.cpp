@@ -13,7 +13,10 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -28,16 +31,19 @@
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"
 #include "gtest/gtest.h"
+#include "index/Meta.h"
 #include "knowhere/comp/index_param.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
 #include "pb/segcore.pb.h"
+#include "plan/PlanNode.h"
 #include "query/PlanImpl.h"
 #include "query/PlanNode.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/Collection.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentSealed.h"
+#include "segcore/test_utils/ConsumerIndexTestUtils.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/GenExprProto.h"
 #include "test_utils/storage_test_utils.h"
@@ -582,4 +588,117 @@ TEST_P(RetrieveTest, Delete) {
             ASSERT_EQ(field2_data.contents_size(), size);
         }
     }
+}
+
+// Copies of a primary key, deletes and rows newer than the query, through the
+// plan. The one-block PK index orders the visible rows alone when there are few
+// of them. The row-blocked index always walks its keys, and both must return
+// the last visible row of each key in key order.
+template <typename T>
+void
+CheckPkIndexRetrieve(DataType pk_type, auto make_key) {
+    constexpr int64_t rows = 8192;
+    constexpr int64_t deletes = 600;
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", pk_type);
+    schema->set_primary_field_id(pk);
+    auto data = DataGen(schema, rows);
+
+    std::mt19937_64 rng(57889);
+    auto* column = data.raw_->mutable_fields_data(0)->mutable_scalars();
+    std::vector<T> keys;
+    for (int64_t row = 0; row < rows; ++row) {
+        keys.push_back(make_key(rng() % 2000));
+        if constexpr (std::is_same_v<T, int64_t>) {
+            column->mutable_long_data()->set_data(row, keys.back());
+        } else {
+            column->mutable_string_data()->set_data(row, keys.back());
+        }
+    }
+    // A later row is not a newer one.
+    std::iota(data.timestamps_.begin(), data.timestamps_.end(), 1);
+    std::shuffle(data.timestamps_.begin(), data.timestamps_.end(), rng);
+
+    proto::schema::IDs deleted;
+    std::vector<T> deleted_keys;
+    std::vector<Timestamp> deleted_at;
+    for (int64_t i = 0; i < deletes; ++i) {
+        deleted_keys.push_back(make_key(rng() % 2000));
+        deleted_at.push_back(1 + rng() % rows);
+        if constexpr (std::is_same_v<T, int64_t>) {
+            deleted.mutable_int_id()->add_data(deleted_keys.back());
+        } else {
+            deleted.mutable_str_id()->add_data(deleted_keys.back());
+        }
+    }
+
+    std::vector<std::unique_ptr<SegmentSealed>> segments;
+    for (const int version : {6, 7}) {
+        Config params;
+        params[index::SCALAR_INDEX_ENGINE_VERSION] = version;
+        params["sort_block_rows"] = 1024;
+        auto info = milvus::test::consumer::MakeLoadIndexInfo(
+            milvus::test::consumer::BuildScalarReader<T>(pk,
+                                                         pk_type,
+                                                         index::ASCENDING_SORT,
+                                                         rows,
+                                                         keys.data(),
+                                                         nullptr,
+                                                         params),
+            pk_type,
+            pk.get());
+        info.index_params[index::PK_INDEX_TYPE] = index::PK_INDEX_TYPE_STL_SORT;
+        auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+        segment->LoadIndex(info);
+        ASSERT_TRUE(dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get())
+                        ->HasPkIndex());
+        ASSERT_TRUE(segment->Delete(deletes, &deleted, deleted_at.data()).ok());
+        segments.push_back(std::move(segment));
+    }
+
+    query::RetrievePlan plan(schema);
+    plan.plan_node_ = std::make_unique<query::RetrievePlanNode>();
+    plan.plan_node_->plannodes_ =
+        std::make_shared<milvus::plan::MvccNode>("visible");
+    plan.field_ids_ = {pk};
+    for (const Timestamp at : {1, 20, 200, 500, 1000, 3000, 8192}) {
+        std::map<T, int64_t> latest;
+        for (int64_t row = 0; row < rows; ++row) {
+            bool visible = data.timestamps_[row] <= at;
+            for (int64_t i = 0; visible && i < deletes; ++i) {
+                visible = deleted_keys[i] != keys[row] || deleted_at[i] > at ||
+                          deleted_at[i] <= data.timestamps_[row];
+            }
+            if (visible) {
+                latest[keys[row]] = row;
+            }
+        }
+        for (const int64_t limit : {-1, 1, 10, 100, 1000}) {
+            SCOPED_TRACE(::testing::Message() << at << "/" << limit);
+            std::vector<int64_t> expected;
+            for (const auto& [key, row] : latest) {
+                if (limit < 0 || std::ssize(expected) < limit) {
+                    expected.push_back(row);
+                }
+            }
+            plan.plan_node_->limit_ = limit;
+            for (const auto& segment : segments) {
+                const auto found =
+                    RetrieveUsingDefaultOutputSize(segment.get(), &plan, at);
+                EXPECT_EQ(std::vector<int64_t>(found->offset().begin(),
+                                               found->offset().end()),
+                          expected);
+                EXPECT_EQ(found->has_more_result(),
+                          expected.size() < latest.size());
+            }
+        }
+    }
+}
+
+TEST(RetrieveByPkIndex, LastVisibleCopyOfEachKey) {
+    CheckPkIndexRetrieve<int64_t>(
+        DataType::INT64, [](int64_t i) { return i * 977 - 1'000'000; });
+    CheckPkIndexRetrieve<std::string>(DataType::VARCHAR, [](int64_t i) {
+        return "key-" + std::to_string(i * 977);
+    });
 }
