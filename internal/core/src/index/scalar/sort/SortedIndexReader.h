@@ -265,21 +265,20 @@ class SortedStorageView {
     // PK-ordered find_first_n over the sorted data (design 20261119).
     // bitset: 1 = filtered out, 0 = passes; returns PK-ordered row offsets
     // and whether more passing rows remain beyond the limit.
-    // Read at most `steps` rows of the index. The result is then complete only
-    // if that covers them all or more passing rows remain.
     std::pair<std::vector<int64_t>, bool>
-    FindFirstN(int64_t limit,
-               const BitsetTypeView& bitset,
-               size_t steps = SIZE_MAX) const;
+    FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
 
     // Append in global key order. Return true only for another distinct
     // passing key beyond cap. Numeric duplicates can span adjacent cells.
+    // Read at most `steps` rows of the index, from `position` on if it is
+    // given, and leave there where the next call continues.
     bool
     AppendPkOffsets(const BitsetTypeView& mask,
                     size_t cap,
                     std::vector<int64_t>& rows,
                     std::optional<T>& tail,
-                    size_t steps = SIZE_MAX) const;
+                    size_t steps = SIZE_MAX,
+                    size_t* position = nullptr) const;
 
     // `positions` is the row -> position map (SortedReaderState
     // idx_to_offsets) when every row has at most one value, else nullptr.
@@ -388,9 +387,7 @@ class SortedStorageView<std::string_view> {
 
     // PK-ordered find_first_n over the sorted string layout (design 20261119).
     std::pair<std::vector<int64_t>, bool>
-    FindFirstN(int64_t limit,
-               const BitsetTypeView& bitset,
-               size_t steps = SIZE_MAX) const;
+    FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
 
     // Append in global key order. Return true only for another distinct
     // passing key beyond cap. Numeric duplicates can span adjacent cells.
@@ -399,7 +396,8 @@ class SortedStorageView<std::string_view> {
                     size_t cap,
                     std::vector<int64_t>& rows,
                     std::optional<std::string>& tail,
-                    size_t steps = SIZE_MAX) const;
+                    size_t steps = SIZE_MAX,
+                    size_t* position = nullptr) const;
 
     // `positions` is the row -> unique value ordinal map (SortedReaderState
     // idx_to_offsets) when every row has at most one value, else nullptr.

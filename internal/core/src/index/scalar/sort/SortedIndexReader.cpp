@@ -943,22 +943,20 @@ template <typename T>
 static std::pair<std::vector<int64_t>, bool>
 CollectPkOffsets(const SortedStorageView<T>& values,
                  int64_t limit,
-                 const BitsetTypeView& mask,
-                 size_t steps) {
+                 const BitsetTypeView& mask) {
     const size_t cap = limit > 0 ? static_cast<size_t>(limit) : SIZE_MAX;
     std::vector<int64_t> rows;
     rows.reserve(std::min(cap, mask.size()));
     std::optional<owned_t<T>> tail;
-    const bool more = values.AppendPkOffsets(mask, cap, rows, tail, steps);
+    const bool more = values.AppendPkOffsets(mask, cap, rows, tail);
     return {std::move(rows), more};
 }
 
 template <typename T>
 std::pair<std::vector<int64_t>, bool>
 SortedStorageView<T>::FindFirstN(int64_t limit,
-                                 const BitsetTypeView& bitset,
-                                 size_t steps) const {
-    return CollectPkOffsets(*this, limit, bitset, steps);
+                                 const BitsetTypeView& bitset) const {
+    return CollectPkOffsets(*this, limit, bitset);
 }
 
 template <typename T>
@@ -967,19 +965,27 @@ SortedStorageView<T>::AppendPkOffsets(const BitsetTypeView& mask,
                                       size_t cap,
                                       std::vector<int64_t>& rows,
                                       std::optional<T>& tail,
-                                      size_t steps) const {
+                                      size_t steps,
+                                      size_t* position) const {
     if (data_.size == 0) {
         return false;
     }
-    const auto size = mask.size();
-    const auto* it = data_.data;
-    const auto* end = it + std::min(data_.size, steps);
+    const auto visible = [mask](int64_t row) {
+        return static_cast<size_t>(row) < mask.size() && !mask[row];
+    };
+    const auto* const begin = data_.data + (position ? *position : 0);
+    const auto* it = begin;
+    const auto* end =
+        it + std::min<size_t>(data_.data + data_.size - begin, steps);
+    if (position) {
+        *position = end - data_.data;
+    }
     // Only the first run can continue a key emitted by an earlier cell.
     // Resolve it even after reaching the limit, before deciding has_more.
     if (tail) {
         while (it != end && it->a_ == *tail) {
             const int64_t row = (it++)->idx_;
-            if (static_cast<size_t>(row) < size && !mask[row]) {
+            if (visible(row)) {
                 rows.back() = std::max(rows.back(), row);
             }
         }
@@ -987,26 +993,29 @@ SortedStorageView<T>::AppendPkOffsets(const BitsetTypeView& mask,
     // Equal keys are contiguous, but std::sort does not order their row IDs.
     const auto* last = it;
     auto hits = rows.size();
-    while (it != end) {
-        const auto value = it->a_;
-        int64_t latest = -1;
-        do {
-            const auto row = (it++)->idx_;
-            if (static_cast<size_t>(row) < size && !mask[row] && row > latest) {
-                latest = row;
-            }
-        } while (it != end && it->a_ == value);
-        if (latest < 0) {
-            continue;
+    while (true) {
+        // With a sparse mask the walk spends its time here.
+        while (it != end && !visible(it->idx_)) {
+            ++it;
+        }
+        if (it == end) {
+            break;
         }
         if (hits == cap) {
             return true;
+        }
+        const auto value = it->a_;
+        int64_t latest = it->idx_;
+        while (++it != end && it->a_ == value) {
+            if (visible(it->idx_)) {
+                latest = std::max<int64_t>(latest, it->idx_);
+            }
         }
         rows.push_back(latest);
         ++hits;
         last = it;
     }
-    if (last != data_.data) {
+    if (last != begin) {
         tail = (last - 1)->a_;
     }
     return false;
@@ -1496,29 +1505,39 @@ namespace {
 
 // Visible rows come back in key order either by walking the index from its
 // smallest key, one step per row whether or not it is visible, or by ordering
-// those rows alone, which costs about this many steps for each (PkFirstN in
-// sorted_range_benchmark measures both).
+// those rows alone, which costs about this many steps for each, fewer for
+// VARCHAR and more for INT64 (PkFirstN in sorted_range_benchmark measures
+// both).
 constexpr size_t kPkWalkStepsPerRow = 8;
 
-// The steps to walk before ordering the visible rows instead: none, or, if a
-// limit may end the walk early, as many as the ordering costs. SIZE_MAX is a
-// walk to the end, for when both together cost more than that. A dense mask is
-// recognized from its first rows.
+// The steps to walk in all before ordering the visible rows instead, when the
+// first `tried` did not fill a limit of `cap` keys. None if the walk would take
+// longer than the ordering with those rows spread evenly over the keys. They
+// may not be, so otherwise walk up to twice that far, and at least for the cost
+// of the ordering. SIZE_MAX is a walk to the end, for when both together cost
+// more. A dense mask is recognized from its first rows.
 size_t
-PkWalkSteps(const BitsetTypeView& mask, size_t count, size_t cap) {
+PkWalkSteps(const BitsetTypeView& mask,
+            size_t count,
+            size_t cap,
+            size_t tried) {
     constexpr size_t kChunk = 1 << 16;
     const auto size = std::min(mask.size(), count);
-    size_t visible = 0, steps = 0;
+    size_t visible = 0, ordering = 0;
     for (size_t at = 0; at < size; at += kChunk) {
         const auto rows = mask.view(at, std::min(kChunk, size - at));
         visible += rows.size() - rows.count();
-        const auto ordering = visible * kPkWalkStepsPerRow;
-        steps = cap < visible ? ordering : 0;
-        if (steps + ordering > count) {
+        ordering = visible * kPkWalkStepsPerRow;
+        if (ordering > count) {
             return SIZE_MAX;
         }
     }
-    return steps;
+    const auto even = cap < visible ? count * cap / visible : count;
+    if (even > tried + ordering) {
+        return 0;
+    }
+    const auto steps = std::max(2 * even, ordering);
+    return steps + ordering > count ? SIZE_MAX : steps;
 }
 
 // Sort by sorted position, the high half. Hits arrive in row order, so a
@@ -1616,20 +1635,25 @@ SortedIndexReader<T>::FindFirstN(int64_t limit,
     }
     const size_t count = storage->state.total_num_rows;
     const size_t cap = limit > 0 ? static_cast<size_t>(limit) : SIZE_MAX;
+    std::vector<int64_t> rows;
+    std::optional<owned_t<T>> tail;
+    size_t position = 0;
+    const auto walk = [&](size_t steps) {
+        rows.reserve(std::min(cap, bitset.size()));
+        return values.AppendPkOffsets(
+            bitset, cap, rows, tail, steps, &position);
+    };
     // A short walk often fills a small limit in less time than it takes to
     // count the visible rows.
     const size_t tried = cap < count / 64 ? count / 64 : 0;
-    if (tried != 0) {
-        auto found = values.FindFirstN(limit, bitset, tried);
-        if (found.second) {
-            return found;
-        }
+    if (tried != 0 && walk(tried)) {
+        return {std::move(rows), true};
     }
-    const auto steps = PkWalkSteps(bitset, count, cap);
+    const auto steps = PkWalkSteps(bitset, count, cap, tried);
     if (steps > tried) {
-        auto found = values.FindFirstN(limit, bitset, steps);
-        if (found.second || steps == SIZE_MAX) {
-            return found;
+        const bool more = walk(steps - tried);
+        if (more || steps == SIZE_MAX) {
+            return {std::move(rows), more};
         }
     }
     return OrderPkRows(*storage, cap, bitset);
@@ -1820,10 +1844,9 @@ SortedStorageView<std::string_view>::Contain(
 }
 
 std::pair<std::vector<int64_t>, bool>
-SortedStorageView<std::string_view>::FindFirstN(int64_t limit,
-                                                const BitsetTypeView& bitset,
-                                                size_t steps) const {
-    return CollectPkOffsets(*this, limit, bitset, steps);
+SortedStorageView<std::string_view>::FindFirstN(
+    int64_t limit, const BitsetTypeView& bitset) const {
+    return CollectPkOffsets(*this, limit, bitset);
 }
 
 bool
@@ -1832,13 +1855,17 @@ SortedStorageView<std::string_view>::AppendPkOffsets(
     size_t cap,
     std::vector<int64_t>& rows,
     std::optional<std::string>&,
-    size_t steps) const {
+    size_t steps,
+    size_t* position) const {
     // A complete posting list belongs to exactly one dictionary block.
-    return VisitLayout(*layout_, [&](const auto& layout) {
+    return VisitLayout(*layout_, [&, mask](const auto& layout) {
         const auto count = layout.UniqueCount();
-        for (size_t i = 0; i < count; ++i) {
+        for (size_t i = position ? *position : 0; i < count; ++i) {
             const auto posting = layout.Posting(i);
             if (posting.size > steps) {
+                if (position) {
+                    *position = i;
+                }
                 return false;
             }
             steps -= posting.size;
