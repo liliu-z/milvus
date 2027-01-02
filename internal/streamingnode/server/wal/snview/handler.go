@@ -315,6 +315,8 @@ func (h *SNQueryViewHandler) IsNonEquivalentReplacement(candidate *viewpb.QueryV
 	return shard.isNonEquivalentReplacement(candidate)
 }
 
+// Meta and View of a lease acquired for planning, Mirror included, are the
+// published View itself: callers must not modify them.
 type QueryViewLease struct {
 	Mirror  *QueryViewLease
 	Version qviews.QueryViewVersion

@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus/internal/json"
@@ -190,13 +189,13 @@ func getDialOptions(rb resolver.Builder) []grpc.DialOption {
 		grpc.WithTransportCredentials(creds),
 		grpc.WithChainUnaryInterceptor(
 			mlog.UnaryClientInterceptor(),
-			otelgrpc.UnaryClientInterceptor(tracer.GetInterceptorOpts()...),
+			tracer.UnaryClientInterceptor(),
 			interceptor.ClusterInjectionUnaryClientInterceptor(),
 			streamingserviceinterceptor.NewServiceUnaryClientInterceptor(typeutil.StreamingNodeRole),
 		),
 		grpc.WithChainStreamInterceptor(
 			mlog.StreamClientInterceptor(),
-			otelgrpc.StreamClientInterceptor(tracer.GetInterceptorOpts()...),
+			tracer.StreamClientInterceptor(),
 			interceptor.ClusterInjectionStreamClientInterceptor(),
 			streamingserviceinterceptor.NewServiceStreamClientInterceptor(typeutil.StreamingNodeRole),
 		),

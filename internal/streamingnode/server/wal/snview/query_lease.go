@@ -16,8 +16,9 @@ import (
 type leasePurpose int
 
 const (
-	snapshotLease leasePurpose = iota
-	executionLease
+	snapshotLease  leasePurpose = iota // The caller owns a copy of the whole View.
+	executionLease                     // The caller owns a copy of the metadata only.
+	planningLease                      // The caller reads the published View in place.
 )
 
 func (h *SNQueryViewHandler) AcquireUpView(ctx context.Context, shardID qviews.ShardID, version qviews.QueryViewVersion) (*QueryViewLease, error) {
@@ -129,16 +130,25 @@ func waitForRecovery(ctx context.Context, deadline time.Time, changed <-chan str
 func (s *snShardView) newQueryViewLeaseLocked(version qviews.QueryViewVersion, entry *snViewEntry, purpose leasePurpose) *QueryViewLease {
 	entry.queryRefs++
 	var meta *viewpb.QueryViewMeta
+	var view *viewpb.QueryViewOfShard
 	if entry.servingView != nil {
 		s.renewServingLeaseLocked(entry)
-		meta = proto.CloneOf(entry.servingView.Meta)
+		// publishReplicaLocked only ever replaces servingView, so a plan can keep
+		// reading it after the View retires. Copying it would cost every plan time
+		// proportional to the segment count under the shard mutex.
+		view, meta = entry.servingView, entry.servingView.Meta
+		if purpose != planningLease {
+			meta = proto.CloneOf(meta)
+		}
 	} else {
 		// Ready scopes hold only a call reference. Meta already returns a clone.
 		meta = entry.sm.Meta()
 	}
-	var view *viewpb.QueryViewOfShard
-	if purpose == snapshotLease {
-		view = proto.CloneOf(entry.servingView)
+	switch purpose {
+	case snapshotLease:
+		view = proto.CloneOf(view)
+	case executionLease:
+		view = nil
 	}
 	var once sync.Once
 	released := false

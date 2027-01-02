@@ -24,6 +24,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/stats"
 )
 
@@ -127,6 +128,14 @@ func (h *dynamicOtelGrpcStatsHandler) TagRPC(ctx context.Context, info *stats.RP
 
 // HandleRPC processes the RPC stats.
 func (h *dynamicOtelGrpcStatsHandler) HandleRPC(ctx context.Context, stats stats.RPCStats) {
+	// otelgrpc updates the RPC span and its own histograms on every event. An
+	// unrecorded span drops the former, and the latter go nowhere because no otel
+	// MeterProvider is installed (Milvus metrics are native Prometheus ones).
+	// Installing one requires removing this return.
+	if !trace.SpanFromContext(ctx).IsRecording() {
+		return
+	}
+
 	handler := h.getHandler()
 	if handler == nil {
 		return

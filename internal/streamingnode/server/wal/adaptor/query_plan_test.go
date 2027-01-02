@@ -3,14 +3,19 @@ package adaptor
 import (
 	"context"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
@@ -21,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -214,6 +220,103 @@ func TestQueryPlanRejectsUnloadedPartitionBeforePruning(t *testing.T) {
 		require.ErrorContains(t, err, "misses legacy retrieve request")
 		require.EqualValues(t, 6, w.queryViewHandler.TakeViewFeedback().Shards[qviews.NewShardIDFromQVMeta(view.Meta)].RequestCount)
 	})
+}
+
+// TestQueryPlansShareViewsThatChange plans on published Views, without copying
+// them, while the coordinator keeps replacing and retiring those Views. Under the
+// race detector it also fails on any write to a published View.
+func TestQueryPlansShareViewsThatChange(t *testing.T) {
+	paramtable.Init()
+	patchQueryReadRuntime(t)
+	policy := paramtable.Get().QueryViewCfg.HandoffPolicy.Key
+	require.NoError(t, paramtable.Get().Save(policy, "mirroringLinear"))
+	t.Cleanup(func() { paramtable.Get().Reset(policy) })
+
+	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
+	catalog.EXPECT().SaveQueryViews(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	resources := newQueryShutdownTestResMgr(nil)
+	views := snview.RecoverPChannelSNQueryViewHandler(t.Context(), "p", catalog, resources, nil)
+	w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()}, queryViewHandler: views, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
+
+	// Every field a plan derives from the View identifies its version.
+	viewAt := func(version int64, state viewpb.QueryViewState) *viewpb.QueryViewOfShard {
+		view := newQueryShutdownTestView("p_1v0", 1, state)
+		view.Meta.Version.QueryVersion = version
+		view.QueryNode = []*viewpb.QueryViewOfQueryNode{{NodeId: version, Partitions: []*viewpb.QueryViewOfPartition{
+			{PartitionId: 10, SegmentIds: []int64{3 * version, 2 * version}, SegmentRowCounts: []int64{version + 1, version}},
+		}}}
+		return view
+	}
+	apply := func(view *viewpb.QueryViewOfShard) {
+		views.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(view)}})
+	}
+	publish := func(version int64) {
+		preparing := viewAt(version, viewpb.QueryViewState_QueryViewStatePreparing)
+		apply(preparing)
+		acquired, ok := resources.getAcquired(viewKey(preparing))
+		require.True(t, ok)
+		acquired.OnReady()
+		apply(viewAt(version, viewpb.QueryViewState_QueryViewStateUp))
+	}
+	retire := func(version int64) {
+		down := viewAt(version, viewpb.QueryViewState_QueryViewStateDown)
+		down.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+		apply(down)
+		apply(viewAt(version, viewpb.QueryViewState_QueryViewStateDropped))
+	}
+	check := func(planned *viewpb.PlannedQuery) {
+		version := planned.GetPlan().GetVersion().GetQueryVersion()
+		nodes := planned.GetPlan().GetWorkNodes()
+		assert.Equal(t, version, nodes[len(nodes)-1].GetQueryNode().GetNodeId())
+		assert.Equal(t, []int64{version + 1, version}, planned.GetClientOptimizeInfo().GetSearchOptimization().GetSealedSegmentRowCounts())
+	}
+
+	const lastVersion = 100
+	publish(1)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	var planners sync.WaitGroup
+	var plans, mirrored atomic.Int64
+	for range 4 {
+		planners.Go(func() {
+			for ctx.Err() == nil {
+				resp, err := w.GetQueryPlan(t.Context(), &viewpb.GetQueryPlanRequest{
+					CollectionId: 1,
+					ShardId:      &viewpb.ShardID{Vchannel: "p_1v0", ReplicaId: 1},
+					Mvcc:         &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}},
+					Request:      &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{}},
+				})
+				if !assert.NoError(t, err) {
+					return
+				}
+				check(resp.GetPrimary())
+				if resp.GetMirror() != nil {
+					check(resp.GetMirror().GetTarget())
+					mirrored.Add(1)
+				}
+				plans.Add(1)
+			}
+		})
+	}
+	for version := int64(2); version <= lastVersion; version++ {
+		publish(version)
+		planned := plans.Load()
+		require.Eventually(t, func() bool { return plans.Load() > planned }, 10*time.Second, time.Microsecond)
+		retire(version - 1)
+	}
+	stop()
+	planners.Wait()
+	require.Positive(t, mirrored.Load())
+
+	last := viewAt(lastVersion, viewpb.QueryViewState_QueryViewStateUp)
+	lease, err := views.AcquireLatestUpView(t.Context(), viewKey(last).ShardID)
+	require.NoError(t, err)
+	defer lease.Release()
+	another, err := views.AcquireLatestUpView(t.Context(), viewKey(last).ShardID)
+	require.NoError(t, err)
+	defer another.Release()
+	require.Same(t, lease.View, another.View, "plans must share the published View")
+	require.True(t, proto.Equal(last, lease.View), "plans must leave the published View unchanged")
 }
 
 func patchQueryReadRuntime(t *testing.T) *mockey.Mocker {

@@ -31,12 +31,8 @@ func ClientInfoFields(info *commonpb.ClientInfo) []mlog.Field {
 }
 
 func GetIdentifierFromContext(ctx context.Context) (int64, error) {
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return 0, merr.WrapErrParameterInvalidMsg("fail to get metadata from the context")
-	}
-	identifierContent, ok := md[util.IdentifierKey]
-	if !ok || len(identifierContent) < 1 {
+	identifierContent := metadata.ValueFromIncomingContext(ctx, util.IdentifierKey)
+	if len(identifierContent) < 1 {
 		return 0, merr.WrapErrParameterInvalidMsg("no identifier found in metadata")
 	}
 	identifier, err := strconv.ParseInt(identifierContent[0], 10, 64)

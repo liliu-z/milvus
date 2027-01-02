@@ -122,8 +122,7 @@ func executeQueryPlanRPC[T any](
 	call func(context.Context, viewpb.QueryPlanServiceClient) (T, error),
 ) (T, *types.PChannelInfoAssigned, error) {
 	pchannel := funcutil.ToPhysicalChannel(vchannel)
-	logger := mlog.With(mlog.FieldPChannel(pchannel), mlog.String("handler", method))
-	return executeViewRPC(ctx, qvc, logger, pchannel, strong, method, func(ctx context.Context, assign *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
+	return executeViewRPC(ctx, qvc, pchannel, strong, method, func(ctx context.Context, assign *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
 		client, err := qvc.queryPlanService.GetService(ctx)
 		if err != nil {
 			return viewRPCResult[T]{}, err
@@ -140,7 +139,6 @@ func executeViewQueryRPC[T any](
 	method string,
 	call func(context.Context, viewpb.ViewQueryServiceClient) (T, error),
 ) (T, error) {
-	logger := mlog.With(mlog.FieldPChannel(pchannel.Name), mlog.String("handler", method))
 	if source := contextutil.QueryWALReplica(ctx); source != nil {
 		var zero T
 		if source.Channel.Name != pchannel.Name {
@@ -162,7 +160,7 @@ func executeViewQueryRPC[T any](
 		}
 		return call(ctx, client)
 	}
-	resp, _, err := executeViewRPC(ctx, qvc, logger, pchannel.Name, false, method, func(ctx context.Context, _ *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
+	resp, _, err := executeViewRPC(ctx, qvc, pchannel.Name, false, method, func(ctx context.Context, _ *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
 		client, err := qvc.viewQueryService.GetService(ctx)
 		if err != nil {
 			return viewRPCResult[T]{}, err
@@ -176,7 +174,6 @@ func executeViewQueryRPC[T any](
 func executeViewRPC[T any](
 	ctx context.Context,
 	qvc *queryViewClient,
-	logger *mlog.Logger,
 	pchannel string,
 	strong bool,
 	method string,
@@ -190,6 +187,7 @@ func executeViewRPC[T any](
 	if err := ctx.Err(); err != nil {
 		return zero, nil, err
 	}
+	logger := mlog.WithLazy(mlog.FieldPChannel(pchannel), mlog.String("handler", method))
 	// Wait for readiness through the WAL handler's assignment watch and backoff.
 	// A successful connection does not imply that its assigned WAL is still ready.
 	result, err := qvc.owner.createHandlerAfterStreamingNodeReady(ctx, logger, pchannel, func(ctx context.Context, assign *types.PChannelInfoAssigned) (any, error) {

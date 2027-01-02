@@ -142,3 +142,31 @@ func TestServerIDInterceptor(t *testing.T) {
 		assert.NoError(t, err)
 	})
 }
+
+// The validations run on every RPC: they must match keys as loosely as
+// metadata.FromIncomingContext did, without copying the metadata as it does.
+func TestValidationReadsOnlyItsOwnKey(t *testing.T) {
+	info := &grpc.UnaryServerInfo{FullMethod: "MockMethod"}
+	handler := func(context.Context, any) (any, error) { return nil, nil }
+	serverID := ServerIDValidationUnaryServerInterceptor(paramtable.GetNodeID)
+	cluster := ClusterValidationUnaryServerInterceptor()
+
+	// Metadata built by hand keeps the case of its keys.
+	_, err := serverID(metadata.NewIncomingContext(context.Background(), metadata.MD{ServerIDKey: {"1234"}}), nil, info, handler)
+	assert.ErrorIs(t, err, merr.ErrNodeNotMatch)
+	_, err = cluster(metadata.NewIncomingContext(context.Background(), metadata.MD{ClusterKey: {"another"}}), nil, info, handler)
+	assert.ErrorIs(t, err, merr.ErrServiceCrossClusterRouting)
+
+	md := metadata.Pairs(ServerIDKey, fmt.Sprint(paramtable.GetNodeID()), ClusterKey, paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	for i := range 20 {
+		md.Set(fmt.Sprintf("key-%d", i), "value")
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), md)
+	assert.Less(t, testing.AllocsPerRun(100, func() {
+		_, err1 := serverID(ctx, nil, info, handler)
+		_, err2 := cluster(ctx, nil, info, handler)
+		if err1 != nil || err2 != nil {
+			t.Fatal(err1, err2)
+		}
+	}), 20.0)
+}

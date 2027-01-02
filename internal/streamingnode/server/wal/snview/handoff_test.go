@@ -706,6 +706,7 @@ func TestMirroringLinearPlanning(t *testing.T) {
 	require.EqualValues(t, 1, lease.Version.QueryVersion)
 	require.NotNil(t, lease.Mirror)
 	require.EqualValues(t, 2, lease.Mirror.Version.QueryVersion)
+	require.Same(t, target.servingView, lease.Mirror.View)
 	require.EqualValues(t, 1, old.queryRefs)
 	require.EqualValues(t, 1, target.queryRefs)
 	lease.Release()

@@ -18,6 +18,7 @@ package interceptor
 
 import (
 	"context"
+	"strings"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -28,16 +29,17 @@ import (
 
 const ClusterKey = "Cluster"
 
+// clusterIncomingKey is the form gRPC normalizes ClusterKey to. Every RPC looks it
+// up, so the validation uses ValueFromIncomingContext, which finds this exact key
+// directly, rather than copying the whole incoming metadata.
+var clusterIncomingKey = strings.ToLower(ClusterKey)
+
 // ClusterValidationUnaryServerInterceptor returns a new unary server interceptor that
 // rejects the request if the client's cluster differs from that of the server.
 // It is chiefly employed to tackle the `Cross-Cluster Routing` issue.
 func ClusterValidationUnaryServerInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		md, ok := metadata.FromIncomingContext(ctx)
-		if !ok {
-			return handler(ctx, req)
-		}
-		clusters := md.Get(ClusterKey)
+		clusters := metadata.ValueFromIncomingContext(ctx, clusterIncomingKey)
 		if len(clusters) == 0 {
 			return handler(ctx, req)
 		}
@@ -54,11 +56,7 @@ func ClusterValidationUnaryServerInterceptor() grpc.UnaryServerInterceptor {
 // It is chiefly employed to tackle the `Cross-Cluster Routing` issue.
 func ClusterValidationStreamServerInterceptor() grpc.StreamServerInterceptor {
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		md, ok := metadata.FromIncomingContext(ss.Context())
-		if !ok {
-			return handler(srv, ss)
-		}
-		clusters := md.Get(ClusterKey)
+		clusters := metadata.ValueFromIncomingContext(ss.Context(), clusterIncomingKey)
 		if len(clusters) == 0 {
 			return handler(srv, ss)
 		}

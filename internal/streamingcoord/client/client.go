@@ -5,7 +5,6 @@ import (
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
-	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/anypb"
 
@@ -149,13 +148,13 @@ func getDialOptions(rb resolver.Builder) []grpc.DialOption {
 		grpc.WithTransportCredentials(creds),
 		grpc.WithChainUnaryInterceptor(
 			mlog.UnaryClientInterceptor(),
-			otelgrpc.UnaryClientInterceptor(tracer.GetInterceptorOpts()...),
+			tracer.UnaryClientInterceptor(),
 			interceptor.ClusterInjectionUnaryClientInterceptor(),
 			streamingserviceinterceptor.NewServiceUnaryClientInterceptor(),
 		),
 		grpc.WithChainStreamInterceptor(
 			mlog.StreamClientInterceptor(),
-			otelgrpc.StreamClientInterceptor(tracer.GetInterceptorOpts()...),
+			tracer.StreamClientInterceptor(),
 			interceptor.ClusterInjectionStreamClientInterceptor(),
 			streamingserviceinterceptor.NewServiceStreamClientInterceptor(),
 		),

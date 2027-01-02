@@ -85,8 +85,8 @@ type calcDistanceSpec struct {
 // string) and the requested metric/field names. Schema-dependent validation and
 // expression resolution happen in resolveCalcDistance.
 func parseCalcDistance(queryParamsPair []*commonpb.KeyValuePair) (*calcDistanceSpec, error) {
-	raw, err := funcutil.GetAttrByKeyFromRepeatedKV(CalcDistanceKey, queryParamsPair)
-	if err != nil {
+	raw, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(CalcDistanceKey, queryParamsPair)
+	if !ok {
 		// key absent: no calc_distance requested
 		return nil, nil
 	}

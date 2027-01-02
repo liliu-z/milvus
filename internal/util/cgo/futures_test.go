@@ -9,10 +9,13 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -40,6 +43,48 @@ func TestCallerKeepsInitialCapacity(t *testing.T) {
 	require.NoError(t, pt.Save(item.Key, factor))
 	require.NotEqual(t, cap(ch), item.GetAsInt())
 	require.Equal(t, ch, getCGOCaller().ch)
+}
+
+func TestCallerLimitAndMetrics(t *testing.T) {
+	const nodeID = "caller-test-node"
+	samples := func(vec *prometheus.HistogramVec, labels ...string) uint64 {
+		metric := &dto.Metric{}
+		require.NoError(t, vec.WithLabelValues(labels...).(prometheus.Metric).Write(metric))
+		return metric.GetHistogram().GetSampleCount()
+	}
+	running := func() float64 { return testutil.ToFloat64(metrics.RunningCgoCallTotal.WithLabelValues(nodeID)) }
+
+	queued, a, b := samples(metrics.CGOQueueDuration, nodeID), samples(metrics.CGODuration, nodeID, "a"), samples(metrics.CGODuration, nodeID, "b")
+	c := newCGOCaller(nodeID, 2)
+	var wg sync.WaitGroup
+	release := make(chan struct{})
+	for _, name := range []string{"a", "b", "a"} {
+		wg.Go(func() { c.call(name, func() { <-release }) })
+	}
+	require.Eventually(t, func() bool { return running() == 2 }, 10*time.Second, time.Millisecond)
+	require.Never(t, func() bool { return running() != 2 }, 50*time.Millisecond, time.Millisecond, "the third call must wait for a slot")
+	close(release)
+	wg.Wait()
+	// Every name is resolved by now; each must still reach its own series.
+	c.call("a", func() {})
+	c.call("b", func() {})
+
+	require.Zero(t, running())
+	require.Equal(t, queued+5, samples(metrics.CGOQueueDuration, nodeID))
+	require.Equal(t, a+3, samples(metrics.CGODuration, nodeID, "a"))
+	require.Equal(t, b+2, samples(metrics.CGODuration, nodeID, "b"))
+
+	// A call must not look its labels up again, which would recreate deleted series.
+	deleted := func() []bool {
+		return []bool{
+			metrics.CGOQueueDuration.DeleteLabelValues(nodeID),
+			metrics.RunningCgoCallTotal.DeleteLabelValues(nodeID),
+			metrics.CGODuration.DeleteLabelValues(nodeID, "a"),
+		}
+	}
+	require.Equal(t, []bool{true, true, true}, deleted())
+	c.call("a", func() {})
+	require.Equal(t, []bool{false, false, false}, deleted())
 }
 
 func TestFutureWithConcurrentReleaseAndCancel(t *testing.T) {

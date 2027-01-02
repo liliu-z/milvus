@@ -132,7 +132,7 @@ func parseStrictBoolString(raw string) (bool, error) {
 func parseIndexHintParams(params []*commonpb.KeyValuePair) (parsedIndexHint, error) {
 	var out parsedIndexHint
 
-	if rawParams, err := funcutil.GetAttrByKeyFromRepeatedKV(ParamsKey, params); err == nil && rawParams != "" {
+	if rawParams, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(ParamsKey, params); ok && rawParams != "" {
 		if strings.Contains(rawParams, IndexHintsKey) || strings.Contains(rawParams, IndexHintStrictKey) {
 			var nested map[string]json.RawMessage
 			if json.Unmarshal([]byte(rawParams), &nested) == nil {
@@ -147,7 +147,7 @@ func parseIndexHintParams(params []*commonpb.KeyValuePair) (parsedIndexHint, err
 		}
 	}
 
-	if topVal, err := funcutil.GetAttrByKeyFromRepeatedKV(IndexHintsKey, params); err == nil {
+	if topVal, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(IndexHintsKey, params); ok {
 		names, parseErr := parseHintNamesJSON(topVal)
 		if parseErr != nil {
 			return parsedIndexHint{}, parseErr
@@ -156,7 +156,7 @@ func parseIndexHintParams(params []*commonpb.KeyValuePair) (parsedIndexHint, err
 		out.hasHint = true
 	}
 
-	if topStrict, err := funcutil.GetAttrByKeyFromRepeatedKV(IndexHintStrictKey, params); err == nil {
+	if topStrict, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(IndexHintStrictKey, params); ok {
 		strict, parseErr := parseStrictBoolString(topStrict)
 		if parseErr != nil {
 			return parsedIndexHint{}, parseErr
@@ -350,7 +350,7 @@ func (r *hintResolver) resolveItems(
 		isJSON := field != nil && field.GetDataType() == schemapb.DataType_JSON
 		var jsonPath string
 		if isJSON {
-			jsonPath, _ = funcutil.GetAttrByKeyFromRepeatedKV(common.JSONPathKey, info.GetIndexParams())
+			jsonPath, _ = funcutil.TryGetAttrByKeyFromRepeatedKV(common.JSONPathKey, info.GetIndexParams())
 		}
 		items = append(items, resolvedHintItem{
 			name:     name,
