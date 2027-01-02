@@ -17,13 +17,11 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <numeric>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -197,102 +195,6 @@ StringScanPays(size_t count, size_t postings, size_t rows, size_t scans = 1) {
                scans * (count / kStringScanDivisor);
 }
 
-// Visible rows come back in key order either by walking the index from its
-// smallest key, one step per entry whether or not its row is visible, or by
-// ordering those rows alone, which costs about this many steps for each
-// (PkFirstN in sorted_range_benchmark measures both).
-inline constexpr size_t kPkWalkStepsPerRow = 8;
-
-// The steps to walk before ordering the visible rows instead: none, or, if a
-// limit may end the walk early, as many as the ordering costs. SIZE_MAX is a
-// walk to the end, for when both together cost more than that. A dense mask is
-// recognized from its first rows.
-inline size_t
-PkWalkSteps(const BitsetTypeView& mask, size_t count, size_t cap) {
-    constexpr size_t kChunk = 1 << 16;
-    const auto size = std::min(mask.size(), count);
-    size_t visible = 0, steps = 0;
-    for (size_t at = 0; at < size; at += kChunk) {
-        const auto rows = mask.view(at, std::min(kChunk, size - at));
-        visible += rows.size() - rows.count();
-        const auto ordering = visible * kPkWalkStepsPerRow;
-        steps = cap < visible ? ordering : 0;
-        if (steps + ordering > count) {
-            return SIZE_MAX;
-        }
-    }
-    return steps;
-}
-
-// A visible row and its sorted position, ordered by position first.
-inline uint64_t
-PkHit(int32_t position, size_t row) {
-    return static_cast<uint64_t>(position) << 32 | row;
-}
-
-// Hits arrive in row order, so a stable radix sort by position is enough.
-inline void
-SortPkHits(std::vector<uint64_t>& hits) {
-    constexpr size_t kBits = 11;
-    if (hits.size() < 256) {
-        std::sort(hits.begin(), hits.end());
-        return;
-    }
-    uint64_t used = 0;
-    for (const auto hit : hits) {
-        used |= hit;
-    }
-    std::vector<uint64_t> sorted(hits.size());
-    for (size_t shift = 32; shift < 64 && used >> shift; shift += kBits) {
-        const auto digit = [&](uint64_t hit) {
-            return (hit >> shift) & ((1 << kBits) - 1);
-        };
-        std::array<uint32_t, 1 << kBits> ends{};
-        for (const auto hit : hits) {
-            ++ends[digit(hit)];
-        }
-        std::exclusive_scan(ends.begin(), ends.end(), ends.begin(), 0U);
-        for (const auto hit : hits) {
-            sorted[ends[digit(hit)]++] = hit;
-        }
-        hits.swap(sorted);
-    }
-}
-
-// The largest row of each of the first `cap` keys in key order, and whether
-// another key follows: what AppendPkOffsets returns for the same visible rows.
-// A string position is the ordinal of a unique value, so only numeric hits
-// read keys, in increasing position order.
-template <typename T, typename KeyAt>
-std::pair<std::vector<int64_t>, bool>
-LatestPerKey(std::vector<uint64_t> hits, size_t cap, KeyAt key_at) {
-    SortPkHits(hits);
-    std::vector<int64_t> rows;
-    rows.reserve(std::min(cap, hits.size()));
-    std::conditional_t<std::is_same_v<T, std::string_view>, size_t, T> last{};
-    for (const auto hit : hits) {
-        const size_t position = hit >> 32;
-        const auto row = static_cast<int64_t>(hit & UINT32_MAX);
-        const auto key = [&] {
-            if constexpr (std::is_same_v<T, std::string_view>) {
-                return position;
-            } else {
-                return key_at(position);
-            }
-        }();
-        if (!rows.empty() && key == last) {
-            rows.back() = std::max(rows.back(), row);
-            continue;
-        }
-        if (rows.size() == cap) {
-            return {std::move(rows), true};
-        }
-        rows.push_back(row);
-        last = key;
-    }
-    return {std::move(rows), false};
-}
-
 struct SortedReaderState {
     std::shared_ptr<const TargetBitmap> valid_bitset;
     const int32_t* idx_to_offsets{nullptr};
@@ -360,10 +262,18 @@ class SortedStorageView {
     bool
     Contain(const T& value) const;
 
-    // Append in global key order (design 20261119). Return true only for
-    // another distinct passing key beyond cap. Numeric duplicates can span
-    // adjacent cells. Visit at most `steps` entries: `rows` is complete only
-    // if that covers them all or the result is true.
+    // PK-ordered find_first_n over the sorted data (design 20261119).
+    // bitset: 1 = filtered out, 0 = passes; returns PK-ordered row offsets
+    // and whether more passing rows remain beyond the limit.
+    // Read at most `steps` rows of the index. The result is then complete only
+    // if that covers them all or more passing rows remain.
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit,
+               const BitsetTypeView& bitset,
+               size_t steps = SIZE_MAX) const;
+
+    // Append in global key order. Return true only for another distinct
+    // passing key beyond cap. Numeric duplicates can span adjacent cells.
     bool
     AppendPkOffsets(const BitsetTypeView& mask,
                     size_t cap,
@@ -476,8 +386,14 @@ class SortedStorageView<std::string_view> {
     bool
     Contain(const std::string_view& value) const;
 
-    // As for the numeric view. An entry is a row in a value's postings, and a
-    // value that exceeds the remaining steps ends the visit.
+    // PK-ordered find_first_n over the sorted string layout (design 20261119).
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit,
+               const BitsetTypeView& bitset,
+               size_t steps = SIZE_MAX) const;
+
+    // Append in global key order. Return true only for another distinct
+    // passing key beyond cap. Numeric duplicates can span adjacent cells.
     bool
     AppendPkOffsets(const BitsetTypeView& mask,
                     size_t cap,

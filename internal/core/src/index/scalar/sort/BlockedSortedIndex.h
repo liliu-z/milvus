@@ -125,72 +125,17 @@ class BlockedSortedReader final
 
     std::pair<std::vector<int64_t>, bool>
     FindFirstN(int64_t limit, const BitsetTypeView& mask) const override {
-        const auto& keys = blocks_->keys;
-        if (keys.empty()) {
-            return {};
-        }
         const size_t cap = limit > 0 ? static_cast<size_t>(limit) : SIZE_MAX;
-        const size_t count = Count();
-        auto steps = HasValueLookup()
-                         ? sorted_reader_detail::PkWalkSteps(mask, count, cap)
-                         : SIZE_MAX;
-        // Ordering saves reading all key blocks, unless a limit may end the
-        // walk in the first one. Then only one speculative batch is allowed.
-        std::vector<const Block*> saved;
-        if (steps == 0) {
-            const Interval all{0, keys.back().start + keys.back().count};
-            saved = MatchingBlocks(Intervals{&all, 1});
-        }
-        if (steps != SIZE_MAX && !ForwardFits(saved)) {
-            steps = SIZE_MAX;
-        }
-        if (steps != 0) {
-            std::vector<int64_t> rows;
-            rows.reserve(std::min(cap, mask.size()));
-            std::optional<owned_t<T>> tail;
-            for (const auto& block : keys) {
-                auto pin = blocks_->Pin(block.id, ctx_);
-                if (pin->values->AppendPkOffsets(
-                        mask, cap, rows, tail, steps)) {
-                    return {std::move(rows), true};
-                }
-                // A bounded walk may end inside a block, and the next one
-                // would skip what it left.
-                if (steps != SIZE_MAX) {
-                    break;
-                }
-            }
-            if (steps == SIZE_MAX) {
-                return {std::move(rows), false};
+        std::vector<int64_t> rows;
+        rows.reserve(std::min(cap, mask.size()));
+        std::optional<owned_t<T>> tail;
+        for (const auto& block : blocks_->keys) {
+            auto pin = blocks_->Pin(block.id, ctx_);
+            if (pin->values->AppendPkOffsets(mask, cap, rows, tail)) {
+                return {std::move(rows), true};
             }
         }
-        // Visit every forward cell: one batch then brings in the whole map for
-        // later calls, where single cells would leave gaps that no longer fit.
-        std::vector<uint64_t> hits;
-        auto row = mask.find_first(false);
-        VisitRuns(ForwardBlocks(), [&](size_t i, const Cell* cell) {
-            const auto& f = blocks_->forward[i];
-            for (; row && *row < f.start + f.count;
-                 row = mask.find_next(*row, false)) {
-                const auto position =
-                    cell ? Position(*cell, *row - f.start) : -1;
-                if (position >= 0) {
-                    hits.push_back(sorted_reader_detail::PkHit(position, *row));
-                }
-            }
-        });
-        const Block* block = nullptr;
-        std::shared_ptr<const Cell> pin;
-        return sorted_reader_detail::LatestPerKey<T>(
-            std::move(hits), cap, [&](size_t position) {
-                if (!block || position >= block->start + block->count) {
-                    block = &Locate(keys, position);
-                    // The next load may need the memory this pin holds.
-                    pin.reset();
-                    pin = blocks_->Pin(block->id, ctx_);
-                }
-                return pin->values->ValueAt(position - block->start);
-            });
+        return {std::move(rows), false};
     }
 
     TargetBitmap

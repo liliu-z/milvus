@@ -18,9 +18,11 @@
 #include "index/scalar/sort/SortedMembership.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <sys/mman.h>
 #include <type_traits>
 #include <unistd.h>
@@ -938,6 +940,28 @@ SortedStorageView<T>::Contain(const T& value) const {
 }
 
 template <typename T>
+static std::pair<std::vector<int64_t>, bool>
+CollectPkOffsets(const SortedStorageView<T>& values,
+                 int64_t limit,
+                 const BitsetTypeView& mask,
+                 size_t steps) {
+    const size_t cap = limit > 0 ? static_cast<size_t>(limit) : SIZE_MAX;
+    std::vector<int64_t> rows;
+    rows.reserve(std::min(cap, mask.size()));
+    std::optional<owned_t<T>> tail;
+    const bool more = values.AppendPkOffsets(mask, cap, rows, tail, steps);
+    return {std::move(rows), more};
+}
+
+template <typename T>
+std::pair<std::vector<int64_t>, bool>
+SortedStorageView<T>::FindFirstN(int64_t limit,
+                                 const BitsetTypeView& bitset,
+                                 size_t steps) const {
+    return CollectPkOffsets(*this, limit, bitset, steps);
+}
+
+template <typename T>
 bool
 SortedStorageView<T>::AppendPkOffsets(const BitsetTypeView& mask,
                                       size_t cap,
@@ -1468,33 +1492,78 @@ SortedIndexReader<T>::Contain(const T& value) const {
     return storage->values.Contain(value);
 }
 
-template <typename T>
-std::pair<std::vector<int64_t>, bool>
-SortedIndexReader<T>::FindFirstN(int64_t limit,
-                                 const BitsetTypeView& bitset) const {
-    using namespace sorted_reader_detail;
-    const auto& storage = GetStorage();
-    const auto& state = storage->state;
-    const auto& values = storage->values;
-    const size_t cap = limit > 0 ? static_cast<size_t>(limit) : SIZE_MAX;
-    const auto* positions = RowPositions(state);
-    const auto steps = positions == nullptr
-                           ? SIZE_MAX
-                           : PkWalkSteps(bitset, state.total_num_rows, cap);
-    if (steps != 0) {
-        std::vector<int64_t> rows;
-        rows.reserve(std::min(cap, bitset.size()));
-        std::optional<owned_t<T>> tail;
-        const bool more =
-            values.AppendPkOffsets(bitset, cap, rows, tail, steps);
-        if (more || steps == SIZE_MAX) {
-            return {std::move(rows), more};
+namespace {
+
+// Visible rows come back in key order either by walking the index from its
+// smallest key, one step per row whether or not it is visible, or by ordering
+// those rows alone, which costs about this many steps for each (PkFirstN in
+// sorted_range_benchmark measures both).
+constexpr size_t kPkWalkStepsPerRow = 8;
+
+// The steps to walk before ordering the visible rows instead: none, or, if a
+// limit may end the walk early, as many as the ordering costs. SIZE_MAX is a
+// walk to the end, for when both together cost more than that. A dense mask is
+// recognized from its first rows.
+size_t
+PkWalkSteps(const BitsetTypeView& mask, size_t count, size_t cap) {
+    constexpr size_t kChunk = 1 << 16;
+    const auto size = std::min(mask.size(), count);
+    size_t visible = 0, steps = 0;
+    for (size_t at = 0; at < size; at += kChunk) {
+        const auto rows = mask.view(at, std::min(kChunk, size - at));
+        visible += rows.size() - rows.count();
+        const auto ordering = visible * kPkWalkStepsPerRow;
+        steps = cap < visible ? ordering : 0;
+        if (steps + ordering > count) {
+            return SIZE_MAX;
         }
     }
+    return steps;
+}
+
+// Sort by sorted position, the high half. Hits arrive in row order, so a
+// stable radix sort of that half is enough.
+void
+SortPkHits(std::vector<uint64_t>& hits) {
+    constexpr size_t kBits = 11;
+    if (hits.size() < 256) {
+        std::sort(hits.begin(), hits.end());
+        return;
+    }
+    uint64_t used = 0;
+    for (const auto hit : hits) {
+        used |= hit;
+    }
+    std::vector<uint64_t> sorted(hits.size());
+    for (size_t shift = 32; shift < 64 && used >> shift; shift += kBits) {
+        const auto digit = [&](uint64_t hit) {
+            return (hit >> shift) & ((1 << kBits) - 1);
+        };
+        std::array<uint32_t, 1 << kBits> ends{};
+        for (const auto hit : hits) {
+            ++ends[digit(hit)];
+        }
+        std::exclusive_scan(ends.begin(), ends.end(), ends.begin(), 0U);
+        for (const auto hit : hits) {
+            sorted[ends[digit(hit)]++] = hit;
+        }
+        hits.swap(sorted);
+    }
+}
+
+// What a full walk returns, from the visible rows alone. Without flatten, GCC
+// leaves the calls made for each row out of line, and INT64 takes 1.7x as long.
+template <typename T>
+[[gnu::flatten]] std::pair<std::vector<int64_t>, bool>
+OrderPkRows(const SortedIndexStorage<T>& storage,
+            size_t cap,
+            const BitsetTypeView& mask) {
+    const auto& state = storage.state;
+    const auto& values = storage.values;
+    const auto* positions = RowPositions(state);
     std::vector<uint64_t> hits;
-    for (auto row = bitset.find_first(false);
-         row && *row < state.total_num_rows;
-         row = bitset.find_next(*row, false)) {
+    for (auto row = mask.find_first(false); row && *row < state.total_num_rows;
+         row = mask.find_next(*row, false)) {
         if (!(*state.valid_bitset)[*row]) {
             continue;
         }
@@ -1505,11 +1574,65 @@ SortedIndexReader<T>::FindFirstN(int64_t limit,
                       position,
                       *row);
         }
-        hits.push_back(PkHit(position, *row));
+        hits.push_back(static_cast<uint64_t>(position) << 32 | *row);
     }
-    return LatestPerKey<T>(std::move(hits), cap, [&](size_t position) {
-        return values.ValueAt(position);
-    });
+    SortPkHits(hits);
+    // A string position is the ordinal of a unique value.
+    const auto key_at = [&](size_t position) {
+        if constexpr (std::is_same_v<T, std::string_view>) {
+            return position;
+        } else {
+            return values.ValueAt(position);
+        }
+    };
+    std::vector<int64_t> rows;
+    rows.reserve(std::min(cap, hits.size()));
+    decltype(key_at(0)) last{};
+    for (const auto hit : hits) {
+        const auto key = key_at(hit >> 32);
+        const auto row = static_cast<int64_t>(hit & UINT32_MAX);
+        if (!rows.empty() && key == last) {
+            rows.back() = std::max(rows.back(), row);
+        } else if (rows.size() == cap) {
+            return {std::move(rows), true};
+        } else {
+            rows.push_back(row);
+            last = key;
+        }
+    }
+    return {std::move(rows), false};
+}
+
+}  // namespace
+
+template <typename T>
+std::pair<std::vector<int64_t>, bool>
+SortedIndexReader<T>::FindFirstN(int64_t limit,
+                                 const BitsetTypeView& bitset) const {
+    const auto& storage = GetStorage();
+    const auto& values = storage->values;
+    if (RowPositions(storage->state) == nullptr) {
+        return values.FindFirstN(limit, bitset);
+    }
+    const size_t count = storage->state.total_num_rows;
+    const size_t cap = limit > 0 ? static_cast<size_t>(limit) : SIZE_MAX;
+    // A short walk often fills a small limit in less time than it takes to
+    // count the visible rows.
+    const size_t tried = cap < count / 64 ? count / 64 : 0;
+    if (tried != 0) {
+        auto found = values.FindFirstN(limit, bitset, tried);
+        if (found.second) {
+            return found;
+        }
+    }
+    const auto steps = PkWalkSteps(bitset, count, cap);
+    if (steps > tried) {
+        auto found = values.FindFirstN(limit, bitset, steps);
+        if (found.second || steps == SIZE_MAX) {
+            return found;
+        }
+    }
+    return OrderPkRows(*storage, cap, bitset);
 }
 
 template <typename T>
@@ -1694,6 +1817,13 @@ SortedStorageView<std::string_view>::Contain(
         return index < layout.UniqueCount() && layout.Value(index) == value &&
                layout.Posting(index).size > 0;
     });
+}
+
+std::pair<std::vector<int64_t>, bool>
+SortedStorageView<std::string_view>::FindFirstN(int64_t limit,
+                                                const BitsetTypeView& bitset,
+                                                size_t steps) const {
+    return CollectPkOffsets(*this, limit, bitset, steps);
 }
 
 bool

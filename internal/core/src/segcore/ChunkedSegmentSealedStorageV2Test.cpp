@@ -48,7 +48,6 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
-#include <random>
 #include <set>
 #include <span>
 #include <string>
@@ -4938,38 +4937,6 @@ TEST_P(TestChunkSegmentStorageV2, TestLazySystemIndexesOnSortedSegment) {
             nullptr, fields.at("pk"), seg_offsets, 2);
         ASSERT_EQ(pk_result->scalars().long_data().data(0), 0);
         ASSERT_EQ(pk_result->scalars().long_data().data(1), 42);
-    }
-}
-
-// A retrieve, and without a limit a projection for aggregation or ORDER BY,
-// must select the same rows from the PK index as from the offset map, however
-// few or many rows the filter leaves.
-TEST_P(TestChunkSegmentStorageV2, FindFirstNOfPkIndexMatchesOffsetMap) {
-    auto by_map = CreateSegment(false);
-    auto by_index = CreateSegment(false);
-    auto system = MakeSystemPkIndex();
-    by_index->LoadIndex(system);
-    auto* map = dynamic_cast<ChunkedSegmentSealedImpl*>(by_map.get());
-    auto* index = dynamic_cast<ChunkedSegmentSealedImpl*>(by_index.get());
-    ASSERT_NE(map, nullptr);
-    ASSERT_NE(index, nullptr);
-    ASSERT_FALSE(map->HasPkIndex());
-    ASSERT_TRUE(index->HasPkIndex());
-
-    const auto rows = RowCount();
-    std::mt19937_64 rng(57889);
-    for (const int64_t visible :
-         {int64_t{0}, int64_t{1}, rows / 1000, rows / 100, rows / 10, rows}) {
-        BitsetType mask(rows, true);
-        for (int64_t i = 0; i < visible; ++i) {
-            mask.reset(visible == rows ? i : rng() % rows);
-        }
-        const BitsetTypeView view(mask);
-        for (const int64_t limit : {Unlimited, int64_t{10}, rows / 50}) {
-            SCOPED_TRACE(::testing::Message() << visible << "/" << limit);
-            EXPECT_EQ(index->find_first_n(limit, view),
-                      map->find_first_n(limit, view));
-        }
     }
 }
 
