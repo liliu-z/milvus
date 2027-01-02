@@ -611,6 +611,7 @@ func (t *QueryTask) resolveExpressionVector(ctx context.Context, expr string, ou
 		node:            t.node,
 		internalTask:    true,
 	}
+	t.singleRead = false // The reference vector comes from the query above.
 	queryRunner, ok := t.node.(taskmodel.QueryRunner)
 	if !ok {
 		return nil, merr.WrapErrServiceInternalMsg("host node does not implement QueryRunner")

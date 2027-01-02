@@ -105,6 +105,8 @@ type QueryTask struct {
 	// as two, and would move counters the user never set (the synthesized
 	// request pins its own consistency level and output fields).
 	internalTask bool
+	// singleRead is LegacyQueryRequest.SingleRead.
+	singleRead bool
 	// features accumulates this request's counters during PreExecute and is
 	// flushed once when it returns, however it returns, so a request the Proxy
 	// rejects part-way is counted as completely as one it accepts -- the same
@@ -159,6 +161,11 @@ func (t *QueryTask) Result() *milvuspb.QueryResults {
 // feature counters must not see them.
 func (t *QueryTask) MarkInternal() {
 	t.internalTask = true
+}
+
+// MarkSingleRead states that the user's answer comes from this query alone.
+func (t *QueryTask) MarkSingleRead() {
+	t.singleRead = true
 }
 
 // BindReadSchema fixes an internal read to its parent operation's schema. A
@@ -1120,7 +1127,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	t.preAllocFactor = paramtable.Get().ProxyCfg.ReduceStreamPreAllocFactor.GetAsFloat()
 	request := &queryclient.LegacyQueryRequest{
 		Req: t.RetrieveRequest, Plans: t.queryViewPlans, Schema: t.schema.CollectionSchema,
-		BarrierMVCC: t.MvccTimestamp, AllowStreaming: enableReduceStream,
+		BarrierMVCC: t.MvccTimestamp, SingleRead: t.singleRead, AllowStreaming: enableReduceStream,
 		ReduceStreamChunkBytes: reduceStreamChunkBytes,
 	}
 	// Batch retries within each shard before returning. Streaming may fail after

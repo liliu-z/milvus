@@ -37,7 +37,7 @@ the corresponding request is planned/executed against the selected resources.
 
 | Input | Meaning | Retry behavior |
 | --- | --- | --- |
-| Consistency level | Obtain paired frontiers from a complete published primary-WAL prefix | May select a new prefix when replanning |
+| Consistency level | Obtain paired frontiers from a complete primary-WAL prefix: published, or delivered by the local scanner for a Bounded or Eventually single read when that covers the guarantee timestamp | May select a new prefix when replanning |
 | Explicit `QueryPlanMVCC` | Caller fixes Growing and Transform frontiers | Preserve both frontiers |
 | `BarrierMVCC=B` | Establish WAL coverage for a scalar snapshot B | Preserve logical B; execution frontiers may be smaller where the covered prefix proves no intervening events |
 
@@ -53,6 +53,64 @@ its minimum once from completed query-relevant writes of this VChannel and
 global publication operations. Later appends do not move the attempt's target.
 A sufficient published snapshot returns immediately on an idle channel. Pending
 writes trigger TimeTick sync. Writer seal and caller cancellation interrupt waits.
+Bounded and Eventually single reads are the exception described next.
+
+### Bounded and Eventually single reads use the delivered prefix
+
+Published frontiers are ahead of the local runtime until the confirming TimeTick
+has been appended and scanned. That append waits for a WAL flush, so under
+continuous writes a read of the published pair waits for most of a flush
+interval. Publishing pending writes also needs a new timestamp from the
+coordinator.
+
+On a WAL with a [replica ID](../../wal/wal-replicas.md#query-execution-on-a-physical-wal-replica)
+the writer's queries run on the same local scanner, buffer and runtime as those of a
+read-only replica. A Bounded or Eventually single read on the writer therefore first
+applies the read-only replica's coverage rule to the request's guarantee
+timestamp B. The scanner prefix covers B when
+
+- the scanner has reached B; or
+- the writer has confirmed B and the scanner has reached the last confirmation
+  that was appended. An idle WAL confirms TimeTicks without appending them.
+
+The plan then uses the scanner's frontiers of this VChannel and waits only for
+the runtime to apply what has already been delivered to it. The View is leased
+before sampling, and it becomes Ready only after the scanner has passed the Flush
+of every segment it expects to be sealed, so the pair is not behind the
+growing-to-sealed handoff.
+
+Such a read needs no TimeTick sync and ignores pending writes. Otherwise it
+follows the Strong path: the scanner lags by more than `common.gracefulTime`, a
+DDL raised B (Proxy takes the maximum with the collection's update timestamp),
+the request carries no guarantee timestamp, the scanner has no baseline for the
+VChannel, or the WAL has no replica ID because an older coordinator assigned it.
+
+A Bounded read can consequently miss writes that were acknowledged shortly before
+it. In a healthy cluster the gap is the time to confirm and deliver a write:
+up to one `proxy.timeTickInterval`, one WAL append and the scan. It is limited by
+`common.gracefulTime`. Eventually has no limit beyond DDL. Clients that must read
+their own writes need Session or Strong.
+
+Two plans sampled this way can use different prefixes even when nothing is written
+between them. A request that combines two such reads could then see a completed
+write in one of them only. The planner cannot tell, so Proxy sets `single_read` on
+`GetQueryPlanRequest` when the answer comes from one read. Without it, which
+includes every request of an older Proxy, a Bounded or Eventually read takes the
+published prefix as Strong does.
+
+Phases of one read share its plan: requery and field materialization, the filter
+and ANN stages, Hybrid sub-searches, and the second percentile round. These
+requests plan two reads, and Proxy does not set the flag for either:
+
+- a search by primary key, which first queries the vectors;
+- a `calc_distance` reference expression, which first queries the reference vector;
+- a Search whose params contain `enable_recall_calculation`, at any depth and with any
+  value, or a unicode escape that could spell it. The external query hook that reads the key can have Proxy compare the search
+  with a ground truth search.
+
+`single_read` belongs to the plan request only. The Search or Query request that
+workers execute keeps the user's consistency level. Requests with a barrier or an
+explicit `QueryPlanMVCC` do not carry the flag.
 
 ACK publication can precede the deferred append callback. Callbacks at or below
 the published prefix are ignored; newer callbacks retain only a pending bound.

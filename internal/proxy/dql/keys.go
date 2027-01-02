@@ -46,6 +46,10 @@ const (
 	ParamsKey            = common.ParamsKey
 	ExprParamsKey        = "expr_params"
 	RoundDecimalKey      = "round_decimal"
+	// RecallCalculationKey in the search params asks for the recall of a Search. The
+	// query hook reads it. Should a hook evaluate the recall without it, the ground
+	// truth is still a second search at the latest snapshot.
+	RecallCalculationKey = "enable_recall_calculation"
 	OffsetKey            = "offset"
 	LimitKey             = "limit"
 	// key for timestamptz translation

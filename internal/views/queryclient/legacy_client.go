@@ -50,6 +50,9 @@ type LegacySearchRequest struct {
 	// BarrierMVCC fixes a scalar snapshot and actively establishes WAL coverage.
 	// Mutually exclusive with MVCC. Zero preserves ordinary consistency sampling.
 	BarrierMVCC uint64
+	// SingleRead tells the planner that no separately planned read is combined
+	// with this one. Only planning uses it; Req keeps the user's level.
+	SingleRead bool
 	// AllowStreaming is resolved by Proxy from server configuration.
 	AllowStreaming bool
 	// ReduceStreamChunkBytes is the server setting captured for this request.
@@ -90,6 +93,9 @@ type LegacyQueryRequest struct {
 	// BarrierMVCC fixes a scalar snapshot and actively establishes WAL coverage.
 	// Mutually exclusive with MVCC. Zero preserves ordinary consistency sampling.
 	BarrierMVCC uint64
+	// SingleRead tells the planner that no separately planned read is combined
+	// with this one. Only planning uses it; Req keeps the user's level.
+	SingleRead bool
 	// AllowStreaming is resolved by Proxy from server configuration for Queries without retained plans.
 	AllowStreaming bool
 	// ReduceStreamChunkBytes is the server setting captured for this request.
@@ -222,6 +228,7 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 				Req:         req.Req,
 				MVCC:        req.MVCC,
 				BarrierMVCC: req.BarrierMVCC,
+				SingleRead:  req.SingleRead,
 				Reducer:     collector,
 			})
 			if err != nil {
@@ -313,6 +320,7 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 				Req:            req.Req,
 				MVCC:           req.MVCC,
 				BarrierMVCC:    req.BarrierMVCC,
+				SingleRead:     req.SingleRead,
 				retryErrors:    req.RetryErrors,
 				setupCtx:       setupCtx,
 				registerCancel: register,
@@ -382,6 +390,7 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 				Schema:      req.Schema,
 				MVCC:        req.MVCC,
 				BarrierMVCC: req.BarrierMVCC,
+				SingleRead:  req.SingleRead,
 				Reducer:     collector,
 			})
 			if err != nil {
@@ -418,6 +427,7 @@ func (c *legacyClient) queryStream(ctx context.Context, req *LegacyQueryRequest,
 				Schema:         req.Schema,
 				MVCC:           req.MVCC,
 				BarrierMVCC:    req.BarrierMVCC,
+				SingleRead:     req.SingleRead,
 				retryErrors:    req.RetryErrors,
 				setupCtx:       setupCtx,
 				registerCancel: register,

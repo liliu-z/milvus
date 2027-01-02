@@ -7,6 +7,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
@@ -306,7 +307,10 @@ func (p queryPlanner) buildPlannedQueryForLease(ctx context.Context, progressDea
 	runtime := readRuntime.QueryRuntime
 	// Fix one MVCC and wait for the selected runtime's data visibility.
 	// Query admission and schema identity come from the acquired View.
-	if err := runtime.WaitMVCCVisibleUntil(ctx, progressDeadline, mvcc.GetGrowingTimetick(), mvcc.GetTransformingTimetick()); err != nil {
+	visibleTimer := planVisible.Begin()
+	err = runtime.WaitMVCCVisibleUntil(ctx, progressDeadline, mvcc.GetGrowingTimetick(), mvcc.GetTransformingTimetick())
+	visibleTimer.End(err)
+	if err != nil {
 		return nil, readWaitError(ctx, progressDeadline, err)
 	}
 	plan := &viewpb.QueryPlan{
@@ -455,6 +459,7 @@ var (
 	planTotal    = stage.New("streamingNode", "query_plan", "total")
 	planLease    = stage.New("streamingNode", "query_plan", "lease")
 	planMVCC     = stage.New("streamingNode", "query_plan", "mvcc")
+	planVisible  = stage.New("streamingNode", "query_plan", "visibility_wait")
 	planOptimize = stage.New("streamingNode", "query_plan", "global_optimize")
 	planNodes    = stage.New("streamingNode", "query_plan", "build_nodes")
 )
@@ -483,9 +488,44 @@ func (w *walAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.G
 		if w.Channel().AccessMode != types.AccessModeRW {
 			return nil, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
 		}
+		if delivered := w.deliveredQueryPlanMVCC(req, mvcc.ConsistencyLevel, vchannel); delivered != nil {
+			return delivered, nil
+		}
 		return w.latestQueryPlanMVCC(ctx, vchannel)
 	default:
 		return nil, viewerror.NewUnknownError("query plan request misses mvcc source")
+	}
+}
+
+// deliveredQueryPlanMVCC lets a Bounded or Eventually read use the prefix that
+// the local scanner has already delivered, by the coverage rule of a read-only
+// replica. The latest writes reach the scanner only after the TimeTick behind
+// them is durable, which takes a WAL flush and a timestamp from the coordinator.
+// Two plans can pick different prefixes, so the request must be a single read.
+// It returns nil when the prefix does not cover the guarantee timestamp.
+func (w *walAdaptorImpl) deliveredQueryPlanMVCC(req *viewpb.GetQueryPlanRequest, level commonpb.ConsistencyLevel, vchannel string) *viewpb.QueryPlanMVCC {
+	if w.readSide == nil || !req.GetSingleRead() || (level != commonpb.ConsistencyLevel_Bounded && level != commonpb.ConsistencyLevel_Eventually) {
+		return nil
+	}
+	// Proxy folds the collection's last DDL timestamp into the guarantee.
+	guarantee := max(req.GetLegacySearchRequest().GetGuaranteeTimestamp(), req.GetLegacyRetrieveRequest().GetGuaranteeTimestamp())
+	if guarantee == 0 {
+		return nil
+	}
+	if through := w.readSide.replicaBuffer.Through(); through < guarantee {
+		// An idle WAL confirms TimeTicks without appending them.
+		persisted, confirmed := w.param.MVCCManager.GetReplicaTimeTick()
+		if confirmed < guarantee || through < persisted {
+			return nil
+		}
+	}
+	delivered, ok := w.readSide.replicaBuffer.QuerySnapshot(vchannel, 0)
+	if !ok {
+		return nil
+	}
+	return &viewpb.QueryPlanMVCC{
+		GrowingTimetick:      delivered.GrowingTimetick,
+		TransformingTimetick: delivered.TransformingTimetick,
 	}
 }
 

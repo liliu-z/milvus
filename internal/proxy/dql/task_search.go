@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -115,6 +116,8 @@ type SearchTask struct {
 	resultSizeInsufficient bool
 	isTopkReduce           bool
 	isRecallEvaluation     bool
+	// singleRead is LegacySearchRequest.SingleRead.
+	singleRead bool
 	// planOnly marks a task that runs PreExecute only, never Execute.
 	// PreExecute then skips embedding the query text through the
 	// collection's model provider; a new PreExecute step that calls a query
@@ -184,6 +187,11 @@ type SearchTask struct {
 // moves each feature counter at most once.
 func (t *SearchTask) SetCountFeatures(v bool) {
 	t.countFeatures = v
+}
+
+// MarkSingleRead states that the user's answer comes from this search alone.
+func (t *SearchTask) MarkSingleRead() {
+	t.singleRead = true
 }
 
 // featureSink is where this task's feature hooks mark, or nil when the task
@@ -351,6 +359,20 @@ func (t *SearchTask) CanSkipAllocTimestamp() bool {
 func IsSearchIteratorRequest(req *milvuspb.SearchRequest) bool {
 	// Hybrid searches use the top-level parameters for ranking.
 	return len(req.GetSubReqs()) == 0 && isSearchIterator(req.GetSearchParams())
+}
+
+// MayEvaluateRecall reports whether the search params contain RecallCalculationKey
+// at any depth and with any value. What the value means is up to the query hook.
+// JSON may spell the key with unicode escapes, so any such escape counts as well.
+func MayEvaluateRecall(req *milvuspb.SearchRequest) bool {
+	contains := func(kv *commonpb.KeyValuePair) bool {
+		return kv.GetKey() == RecallCalculationKey ||
+			strings.Contains(kv.GetValue(), RecallCalculationKey) || strings.Contains(kv.GetValue(), `\u`)
+	}
+	return slices.ContainsFunc(req.GetSearchParams(), contains) ||
+		slices.ContainsFunc(req.GetSubReqs(), func(sub *milvuspb.SubSearchRequest) bool {
+			return slices.ContainsFunc(sub.GetSearchParams(), contains)
+		})
 }
 
 func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
@@ -1708,6 +1730,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		result, err := legacy.Search(ctx, &queryclient.LegacySearchRequest{
 			Req:                    searchRequest,
 			BarrierMVCC:            t.MvccTimestamp,
+			SingleRead:             t.singleRead,
 			AllowStreaming:         enableReduceStream,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,
 			RetryErrors:            retryErrors,

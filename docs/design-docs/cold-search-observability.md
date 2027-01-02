@@ -69,7 +69,7 @@ cancellation cannot be distinguished from other cancellations at that boundary.
 | StreamingNode / prepare | runtime_initialize, data_version | Runtime initialization/version preparation, including errors |
 | StreamingNode / bm25_stats | ensure_materialized, shared_wait, load, read_decode | Query-time lazy materialization, wait by a caller joining another's materialization, per-segment load, per-file streaming read and decode |
 | Proxy / shard_query | get_plan, fanout, node_dispatch | Each shard attempt and work-node dispatch, including retries. For streaming requests, fanout and node_dispatch end when streams open. Later chunk receives are outside these timers. |
-| StreamingNode / query_plan | total, lease, mvcc, global_optimize, build_nodes | One plan RPC; global optimizer includes lazy BM25 work |
+| StreamingNode / query_plan | total, lease, mvcc, visibility_wait, global_optimize, build_nodes | One plan RPC; visibility_wait is the wait for the local runtime to apply the chosen MVCC, once per planned View; global optimizer includes lazy BM25 work |
 | QueryNode / query_acquire; StreamingNode / query_acquire | lease, local_optimize, visibility_wait, segment_handles | Each Search/Query acquire path |
 | Worker / Search | total, acquire_tasks, execute_tasks | Shared SearchOnView execution code; includes QN and SN, distinguish deployment via target labels |
 | QueryNode / search_task | total, prepare_request, segment_search, reduce_total, prepare_export, arrow_export, unattributed | Execution on selected segments; primary sequential phases are prepare_request, segment_search, reduce_total; cleanup/glue is unattributed |

@@ -2833,6 +2833,10 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 	qt := NewSearchTask(ctx, node, node.sched, request, optimizedSearch, isRecallEvaluation, tr)
 	qt.SetCountFeatures(countFeatures)
 	qt.CollectSearchReadUsage = usage != nil
+	// A search by primary key reads the vectors first. A recall compares two searches.
+	if searchByPK == nil && !isRecallEvaluation && !mayEvaluateRecall(request) {
+		qt.MarkSingleRead()
+	}
 
 	succeeded := false
 	defer func() {
@@ -3062,6 +3066,7 @@ func (node *Proxy) hybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	defer sp.End()
 	qt, newSearchReq := NewHybridSearchTask(ctx, node, node.sched, request, optimizedSearch, tr)
 	qt.SetCountFeatures(countFeatures)
+	qt.MarkSingleRead()
 	usage := querymeter.SearchUsageFromContext(ctx)
 	qt.CollectSearchReadUsage = usage != nil
 
@@ -3785,6 +3790,7 @@ func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequ
 		QueryLabel:            metrics.QueryLabel,
 		CollectQueryReadUsage: reporting.collectRead,
 	}, node.GetMetaCache(), paramtable.Get().ProxyCfg.MustUsePartitionKey.GetAsBool())
+	qt.MarkSingleRead()
 
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &milvuspb.QueryResults{

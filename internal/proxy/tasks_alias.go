@@ -145,6 +145,7 @@ var (
 	NewSearchTask                            = dql.NewSearchTask
 	NewHybridSearchTask                      = dql.NewHybridSearchTask
 	isSearchIteratorRequest                  = dql.IsSearchIteratorRequest
+	mayEvaluateRecall                        = dql.MayEvaluateRecall
 	isQueryIteratorRequest                   = dql.IsQueryIteratorRequest
 	ExplainSearch                            = dql.ExplainSearch
 	NewQueryTask                             = dql.NewQueryTask

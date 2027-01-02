@@ -79,6 +79,64 @@ func TestLegacyClientPlainSearchUsesBatchWhenStreamingDisabled(t *testing.T) {
 	require.Len(t, result.Plans, 2)
 }
 
+// Only the planner learns of SingleRead, on every path and retry. It has no meaning
+// for a plan with a fixed snapshot, and the request keeps the user's level.
+func TestLegacyClientSendsSingleReadToPlanner(t *testing.T) {
+	for _, path := range []string{"batch", "stream", "adaptive"} {
+		for _, operation := range []string{"search", "query"} {
+			for _, singleRead := range []bool{true, false} {
+				for _, barrier := range []uint64{0, 100} {
+					t.Run(fmt.Sprintf("%s/%s/single=%t/barrier=%d", path, operation, singleRead, barrier), func(t *testing.T) {
+						stop := errors.New("stop")
+						var mu sync.Mutex
+						var requests []*viewpb.GetQueryPlanRequest
+						planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, _ qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+							mu.Lock()
+							defer mu.Unlock()
+							requests = append(requests, req)
+							if len(requests) == 1 {
+								return nil, viewerror.NewViewInvalidated("retry")
+							}
+							return nil, stop
+						}}
+						client := newLegacyClient(ViewQueryClientConfig{MaxRetries: 2, ReplicaSelection: func() ReplicaSelectionConfig {
+							cfg := adaptiveTestConfig()
+							cfg.LatencyWeighted, cfg.HedgeEnabled = path == "adaptive", false
+							return cfg
+						}}, planner, &legacyServiceClient{}, &legacyResolver{vchannels: []string{"channel"}})
+						client.shardClient.replicas.channels["channel"] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}}}
+
+						const level = commonpb.ConsistencyLevel_Bounded
+						var err error
+						if operation == "search" {
+							_, err = client.Search(t.Context(), &LegacySearchRequest{
+								AllowStreaming: path == "stream", ReduceStreamChunkBytes: 1024, BarrierMVCC: barrier, SingleRead: singleRead,
+								Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1, ConsistencyLevel: level},
+							})
+						} else {
+							_, err = client.Query(t.Context(), &LegacyQueryRequest{
+								AllowStreaming: path == "stream", ReduceStreamChunkBytes: 1024, BarrierMVCC: barrier, SingleRead: singleRead,
+								Req: &internalpb.RetrieveRequest{CollectionID: 100, ConsistencyLevel: level},
+							})
+						}
+						require.ErrorContains(t, err, stop.Error())
+						require.Len(t, requests, 2)
+						for _, req := range requests {
+							require.Equal(t, singleRead && barrier == 0, req.GetSingleRead())
+							require.Equal(t, barrier, req.GetBarrierMvcc())
+							if operation == "search" {
+								require.Equal(t, level, req.GetLegacySearchRequest().GetConsistencyLevel())
+							} else {
+								require.Equal(t, level, req.GetLegacyRetrieveRequest().GetConsistencyLevel())
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
 func TestOpenVchannelStreamsCancelsLateRegistration(t *testing.T) {
 	primaryErr := errors.New("vchannel failed")
 	failed := make(chan struct{})

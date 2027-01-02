@@ -8681,3 +8681,25 @@ func TestSearchTaskPreExecuteEntityTtlPhysicalTime(t *testing.T) {
 		})
 	}
 }
+
+func TestMayEvaluateRecall(t *testing.T) {
+	params := func(key, value string) []*commonpb.KeyValuePair {
+		return []*commonpb.KeyValuePair{{Key: TopKKey, Value: "10"}, {Key: key, Value: value}}
+	}
+	for _, kv := range [][]*commonpb.KeyValuePair{
+		params("enable_recall_calculation", "true"),
+		params(ParamsKey, `{"enable_recall_calculation": true}`),
+		params(ParamsKey, `{"enable_recall_calculation": false}`),
+		params(ParamsKey, `{"params": {"level": 1, "enable_recall_calculation": "true"}}`),
+		params(ParamsKey, `{"enable_recall_\u0063alculation": true}`),
+	} {
+		require.True(t, MayEvaluateRecall(&milvuspb.SearchRequest{SearchParams: kv}), kv)
+		require.True(t, MayEvaluateRecall(&milvuspb.SearchRequest{
+			SearchParams: params(ParamsKey, "{}"),
+			SubReqs:      []*milvuspb.SubSearchRequest{{}, {SearchParams: kv}},
+		}), kv)
+	}
+	plain := params(ParamsKey, `{"level": 1}`)
+	require.False(t, MayEvaluateRecall(&milvuspb.SearchRequest{SearchParams: plain, SubReqs: []*milvuspb.SubSearchRequest{{SearchParams: plain}}}))
+	require.False(t, MayEvaluateRecall(&milvuspb.SearchRequest{}))
+}
