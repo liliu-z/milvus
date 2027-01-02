@@ -320,12 +320,16 @@ class FailingIteratorReader final : public index::IVectorReader {
 
 class SequenceIterator final : public knowhere::IndexNode::iterator {
  public:
-    explicit SequenceIterator(std::vector<std::pair<int64_t, float>> values)
-        : values_(std::move(values)) {
+    explicit SequenceIterator(std::vector<std::pair<int64_t, float>> values,
+                              std::function<void(size_t)> on_next = {})
+        : values_(std::move(values)), on_next_(std::move(on_next)) {
     }
 
     knowhere::expected<std::pair<int64_t, float>>
     Next() override {
+        if (on_next_) {
+            on_next_(position_);
+        }
         return values_.at(position_++);
     }
 
@@ -336,6 +340,7 @@ class SequenceIterator final : public knowhere::IndexNode::iterator {
 
  private:
     std::vector<std::pair<int64_t, float>> values_;
+    std::function<void(size_t)> on_next_;
     size_t position_{0};
 };
 
@@ -343,7 +348,8 @@ std::shared_ptr<VectorIterator>
 MakeSequenceVectorIterator(
     const std::vector<std::pair<int64_t, float>>& candidates,
     const BitsetView& invalid = {},
-    bool empty_leading_chunk = false) {
+    bool empty_leading_chunk = false,
+    std::function<void(size_t)> on_next = {}) {
     std::vector<std::pair<int64_t, float>> eligible;
     eligible.reserve(candidates.size());
     for (const auto& candidate : candidates) {
@@ -357,7 +363,8 @@ MakeSequenceVectorIterator(
         iterator->AddIterator(std::make_shared<SequenceIterator>(
             std::vector<std::pair<int64_t, float>>{}));
     }
-    iterator->AddIterator(std::make_shared<SequenceIterator>(eligible));
+    iterator->AddIterator(
+        std::make_shared<SequenceIterator>(eligible, std::move(on_next)));
     iterator->seal();
     return iterator;
 }
@@ -1058,11 +1065,20 @@ struct ContinuationRun {
     std::optional<int64_t> next_row;
 };
 
+struct ContinuationOptions {
+    int64_t max_group_size = 0;
+    knowhere::Json search_params = knowhere::Json::object();
+    // Drops the raw data of the group field, which keeps only its index.
+    bool index_only = false;
+    // Cancels the request when this candidate is read.
+    std::optional<size_t> cancel_at;
+};
+
 ContinuationRun
 RunContinuation(const std::vector<int64_t>& labels,
                 const std::vector<std::pair<int64_t, float>>& candidates,
                 const TargetBitmap& invalid,
-                int64_t max_group_size = 0) {
+                const ContinuationOptions& options = {}) {
     gflags::FlagSaver restore_flags;
     gflags::SetCommandLineOption("minloglevel", "0");
     gflags::SetCommandLineOption("v", "5");
@@ -1085,36 +1101,59 @@ RunContinuation(const std::vector<int64_t>& labels,
         }
     }
     auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    if (options.index_only) {
+        auto index = test::consumer::BuildScalarReader<int64_t>(
+            field, DataType::INT64, index::ASCENDING_SORT, rows, labels.data());
+        auto load_info = test::consumer::MakeLoadIndexInfo(
+            std::move(index), DataType::INT64, field.get());
+        load_info.load_resource_request.reset();
+        segment->LoadIndex(load_info);
+        segment->DropFieldData(field);
+    }
+    folly::CancellationSource cancellation;
+    milvus::OpContext op_ctx(cancellation.getToken());
 
     ContinuationRun run;
     SearchResult result;
     result.total_nq_ = 1;
     result.total_data_cnt_ = rows;
-    auto iterator = MakeSequenceVectorIterator(candidates, BitsetView(invalid));
+    auto iterator = MakeSequenceVectorIterator(
+        candidates, BitsetView(invalid), false, [&](size_t position) {
+            if (position == options.cancel_at) {
+                cancellation.requestCancellation();
+            }
+        });
     result.vector_iterators_ =
         std::vector<std::shared_ptr<VectorIterator>>{iterator};
     result.SetVectorSearchProvider(
         BitsetView(invalid),
         [&](const BitsetView& filter, int64_t topk, SearchResult& batch) {
             run.filtered_searches.push_back(topk);
+            std::vector<std::pair<float, int64_t>> found;
             for (auto [row, distance] : candidates) {
-                if (!filter.test(row) && batch.seg_offsets_.size() < topk) {
-                    batch.seg_offsets_.push_back(row);
-                    batch.distances_.push_back(distance);
+                if (!filter.test(row)) {
+                    found.emplace_back(distance, row);
                 }
+            }
+            std::sort(found.begin(), found.end());
+            found.resize(std::min<size_t>(found.size(), topk));
+            for (auto [distance, row] : found) {
+                batch.seg_offsets_.push_back(row);
+                batch.distances_.push_back(distance);
             }
         });
     SearchInfo info;
     info.topk_ = 3;
     info.group_size_ = 3;
-    info.max_group_size_ = max_group_size;
+    info.max_group_size_ = options.max_group_size;
+    info.search_params_ = options.search_params;
     info.strict_group_size_ = true;
     info.group_by_field_ids_ = {field};
     info.metric_type_ = knowhere::metric::L2;
     std::vector<GroupByValueType> groups;
     std::vector<float> distances;
     std::vector<size_t> prefix;
-    SearchSingleGroup(nullptr,
+    SearchSingleGroup(&op_ctx,
                       *result.vector_iterators_,
                       info,
                       groups,
@@ -1182,8 +1221,10 @@ TEST(StrictGroupContinuationTest, LateCloserRowsReplaceFartherOnes) {
               (std::vector<int64_t>{0, 50, 36, 1, 2, 12, 13, 14, 25}));
 
     // A hybrid search keeps more than group_size rows of every group.
-    run = RunContinuation(
-        labels, candidates, TargetBitmap(kContinuationRows, false), 4);
+    run = RunContinuation(labels,
+                          candidates,
+                          TargetBitmap(kContinuationRows, false),
+                          {.max_group_size = 4});
     EXPECT_EQ(
         run.offsets,
         (std::vector<int64_t>{0, 50, 36, 1, 2, 12, 13, 14, 24, 25, 26, 37}));
@@ -1200,7 +1241,8 @@ TEST(StrictGroupContinuationTest, RareGroupsStopAtFirstPaceCheck) {
     auto run = RunContinuation(
         labels, CandidatesInRowOrder(), TargetBitmap(kContinuationRows, false));
     EXPECT_TRUE(run.membership_built);
-    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{3, 3, 3}));
+    // As many rows as were missing before reading on.
+    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{2, 2, 2}));
     std::vector<int64_t> expected{0, 1, 2};
     for (int64_t i = kContinuationRows - 6; i < kContinuationRows; ++i) {
         expected.push_back(i);
@@ -1218,7 +1260,7 @@ TEST(StrictGroupContinuationTest, OnlyUnfinishedGroupsAreSearched) {
     auto run = RunContinuation(
         labels, CandidatesInRowOrder(), TargetBitmap(kContinuationRows, false));
     EXPECT_TRUE(run.membership_built);
-    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{3}));
+    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{2}));
     EXPECT_EQ(run.offsets,
               (std::vector<int64_t>{0,
                                     1,
@@ -1246,7 +1288,7 @@ TEST(StrictGroupContinuationTest, LateFilledGroupIsSearchedAgain) {
     candidates[1000].second = 1.5F;
     auto run = RunContinuation(
         labels, candidates, TargetBitmap(kContinuationRows, false));
-    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{3, 3}));
+    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{2, 2}));
     EXPECT_EQ(run.offsets,
               (std::vector<int64_t>{0,
                                     1,
@@ -1296,6 +1338,42 @@ TEST(StrictGroupContinuationTest, ExhaustedIteratorSettlesFullGroups) {
     EXPECT_EQ(run.offsets,
               (std::vector<int64_t>{0, 1, 2, 12, 13, 14, 24, 25, 26}));
     EXPECT_EQ(run.next_row, std::nullopt);
+}
+
+TEST(StrictGroupContinuationTest, RangeSearchIsNotContinued) {
+    auto run = RunContinuation(DenseLabels(),
+                               CandidatesInRowOrder(),
+                               TargetBitmap(kContinuationRows, false),
+                               {.search_params = {{RADIUS, 1000.0F}}});
+    EXPECT_TRUE(run.membership_built);
+    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{2, 2, 2}));
+    EXPECT_EQ(run.next_row, 3);
+}
+
+TEST(StrictGroupContinuationTest, IndexOnlyFieldIsReadUntilFullOnly) {
+    auto run = RunContinuation(DenseLabels(),
+                               CandidatesInRowOrder(),
+                               TargetBitmap(kContinuationRows, false),
+                               {.index_only = true});
+    EXPECT_TRUE(run.filtered_searches.empty());
+    EXPECT_EQ(run.offsets,
+              (std::vector<int64_t>{0, 1, 2, 12, 13, 14, 24, 25, 26}));
+    EXPECT_EQ(run.next_row, 27);
+}
+
+TEST(StrictGroupContinuationTest, HonorsCancellation) {
+    // While the groups fill, and while they settle from candidate 27 on.
+    for (size_t cancel_at : {5, 40}) {
+        try {
+            RunContinuation(DenseLabels(),
+                            CandidatesInRowOrder(),
+                            TargetBitmap(kContinuationRows, false),
+                            {.cancel_at = cancel_at});
+            FAIL() << "cancelled at " << cancel_at << ", but completed";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+        }
+    }
 }
 
 TEST(StrictGroupContinuationTest, SelectiveFilterShrinksTheBudget) {

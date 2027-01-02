@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -30,6 +31,8 @@
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <random>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -651,6 +654,94 @@ TEST(StrictGroupHnswSearch, PreservesParametersForIndependentPhaseTwo) {
             SearchOnSealedIndex(
                 *schema, entry, info, vectors.data(), nullptr, 1, {}, result),
             SegcoreError);
+    }
+}
+
+TEST(StrictGroupHnswSearch, CompletionNeverAsksForMoreThanMissingRows) {
+    // ef allows exactly the two rows that each group misses after discovery.
+    // There are enough rows to read on before completing group by group.
+    constexpr int64_t n = 9000;
+    constexpr int64_t group_count = n / 3;
+    auto schema = std::make_shared<Schema>();
+    auto vector_field = schema->AddDebugField(
+        "vector", DataType::VECTOR_FLOAT, kDim, knowhere::metric::COSINE);
+    auto group_field = schema->AddDebugField("group", DataType::INT64);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    std::vector<float> vectors(n * kDim);
+    std::mt19937 random(42);
+    std::normal_distribution<float> normal;
+    std::generate(
+        vectors.begin(), vectors.end(), [&] { return normal(random); });
+    // Number the rows by distance to the query, the first vector, so that the
+    // other rows of every group found first are far away.
+    std::vector<std::pair<float, int64_t>> order(n);
+    for (int64_t i = 0; i < n; ++i) {
+        float dot = 0, norm = 0;
+        for (int64_t d = 0; d < kDim; ++d) {
+            const auto value = vectors[i * kDim + d];
+            dot += value * vectors[d];
+            norm += value * value;
+        }
+        order[i] = {-dot / std::sqrt(norm), i};
+    }
+    std::sort(order.begin(), order.end());
+    std::vector<int64_t> labels(n);
+    for (int64_t rank = 0; rank < n; ++rank) {
+        labels[order[rank].second] = rank % group_count;
+    }
+    auto data = segcore::DataGen(schema, n);
+    for (auto& column : *data.raw_->mutable_fields_data()) {
+        if (column.field_id() == group_field.get()) {
+            for (int64_t i = 0; i < n; ++i) {
+                column.mutable_scalars()->mutable_long_data()->set_data(
+                    i, labels[i]);
+            }
+        }
+    }
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    auto valid = std::make_unique<bool[]>(n);
+    std::fill_n(valid.get(), n, true);
+    auto index =
+        BuildNullableVectorIndex(n, kDim, valid.get(), vectors, "HNSW");
+    const auto& entry =
+        dynamic_cast<const index::IVectorReader&>(*index.reader);
+
+    auto info = MakeGroupBySearchInfo(
+        vector_field, group_field, knowhere::metric::COSINE);
+    info.topk_ = 2;
+    info.group_size_ = 3;
+    info.search_params_ = {{"ef", 2}};
+    SearchResult result;
+    SearchOnSealedIndex(
+        *schema, entry, info, vectors.data(), nullptr, 1, {}, result);
+    result.total_data_cnt_ = n;
+    auto no_filter = std::make_shared<TargetBitmap>(n, false);
+    ASSERT_TRUE(result.SearchFilteredVectors(no_filter, 2));
+    ASSERT_THROW(result.SearchFilteredVectors(no_filter, 3), SegcoreError);
+
+    std::vector<CompositeGroupKey> groups;
+    std::vector<int64_t> offsets;
+    std::vector<float> distances;
+    std::vector<size_t> prefix;
+    ASSERT_NO_THROW(exec::SearchGroupBy(nullptr,
+                                        *result.vector_iterators_,
+                                        info,
+                                        groups,
+                                        *segment,
+                                        offsets,
+                                        distances,
+                                        prefix,
+                                        nullptr,
+                                        &result));
+    EXPECT_TRUE(result.strict_group_phase2_used_);
+    std::map<int64_t, std::set<int64_t>> rows_by_group;
+    for (auto offset : offsets) {
+        rows_by_group[labels[offset]].insert(offset);
+    }
+    ASSERT_EQ(rows_by_group.size(), 2);
+    for (const auto& [group, rows] : rows_by_group) {
+        EXPECT_EQ(rows.size(), 3) << "group " << group;
     }
 }
 
