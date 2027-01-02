@@ -9,11 +9,13 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <fmt/core.h>
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <map>
 #include <optional>
 #include <numeric>
+#include <random>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -22,6 +24,7 @@
 #include "test_utils/DataGen.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentSealed.h"
+#include "segcore/segment_c.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/test_utils/ConsumerIndexTestUtils.h"
 #include "plan/PlanNode.h"
@@ -2462,4 +2465,224 @@ TEST(HashTableRehashTest, TestHashTableRehashMultipleRounds) {
         EXPECT_NE(lookup.hits_[i], nullptr)
             << "Group " << i << " not found after multiple rehashes";
     }
+}
+
+namespace {
+
+enum class PkLayout { Sorted, Indexed, IndexedByBlocks, Plain, Growing };
+
+constexpr int64_t kChunkRows[] = {1, 64, 0, 130, 3, 202};
+constexpr int64_t kSegmentRows = 400;
+
+int64_t
+GroupOfRow(int64_t row) {
+    return row * 7919 % 11;
+}
+
+// The same rows for every way a segment finds rows by primary key. Row r has
+// timestamp r + 1, so a query timestamp of t sees the first t rows.
+template <typename T>
+struct KeyedSegment {
+    SchemaPtr schema = std::make_shared<Schema>();
+    FieldId pk, id, group, value;
+    std::vector<T> keys;
+    std::vector<int64_t> values;
+    std::unique_ptr<SegmentInternalInterface> segment;
+
+    // distinct_keys == kSegmentRows gives every row its own key.
+    KeyedSegment(PkLayout layout, int64_t distinct_keys) {
+        constexpr bool is_int = std::is_same_v<T, int64_t>;
+        const auto pk_type = is_int ? DataType::INT64 : DataType::VARCHAR;
+        pk = schema->AddDebugField("pk", pk_type);
+        id = schema->AddDebugField("id", DataType::INT64);
+        group = schema->AddDebugField("group", DataType::INT64);
+        value = schema->AddDebugField("value", DataType::INT64);
+        schema->set_primary_field_id(pk);
+
+        std::vector<int64_t> order(kSegmentRows);
+        for (int64_t row = 0; row < kSegmentRows; ++row) {
+            order[row] = row * distinct_keys / kSegmentRows;
+        }
+        if (layout != PkLayout::Sorted) {
+            std::shuffle(order.begin(), order.end(), std::mt19937_64(7));
+        }
+        std::vector<int64_t> ids(kSegmentRows), groups(kSegmentRows),
+            times(kSegmentRows);
+        for (int64_t row = 0; row < kSegmentRows; ++row) {
+            if constexpr (is_int) {
+                keys.push_back(order[row] * 3 - 500);
+            } else {
+                keys.push_back(fmt::format("key-{:05}", order[row]));
+            }
+            ids[row] = row;
+            groups[row] = GroupOfRow(row);
+            times[row] = row + 1;
+            values.push_back(row * 104729 % 1009 - 500);
+        }
+
+        if (layout == PkLayout::Growing) {
+            auto growing = CreateGrowingSegment(schema, empty_index_meta);
+            auto record = std::make_shared<InsertRecordProto>();
+            record->set_num_rows(kSegmentRows);
+            const auto add = [&](FieldId field, const auto& column) {
+                record->mutable_fields_data()->AddAllocated(
+                    CreateDataArrayFrom(
+                        column.data(), nullptr, kSegmentRows, (*schema)[field])
+                        .release());
+            };
+            add(pk, keys);
+            add(id, ids);
+            add(group, groups);
+            add(value, values);
+            const std::vector<Timestamp> timestamps(times.begin(), times.end());
+            growing->Insert(growing->PreInsert(kSegmentRows),
+                            kSegmentRows,
+                            ids.data(),
+                            timestamps.data(),
+                            record);
+            segment = std::move(growing);
+            return;
+        }
+
+        LoadFieldDataInfo load_info;
+        auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        const auto add = [&]<typename V>(FieldId field,
+                                         DataType type,
+                                         const std::vector<V>& column) {
+            std::vector<FieldDataPtr> chunks;
+            int64_t begin = 0;
+            for (const auto rows : kChunkRows) {
+                // A chunk of fixed-width values takes at least one row.
+                if (rows == 0 && !std::is_same_v<V, std::string>) {
+                    continue;
+                }
+                chunks.push_back(std::make_shared<FieldData<V>>(type, false));
+                chunks.back()->FillFieldData(column.data() + begin, rows);
+                begin += rows;
+            }
+            auto info = PrepareSingleFieldInsertBinlog(
+                1, 2, 3, field.get(), std::move(chunks), cm);
+            load_info.field_infos.merge(info.field_infos);
+        };
+        add(RowFieldID, DataType::INT64, ids);
+        add(TimestampFieldID, DataType::INT64, times);
+        add(pk, pk_type, keys);
+        add(id, DataType::INT64, ids);
+        add(group, DataType::INT64, groups);
+        add(value, DataType::INT64, values);
+
+        auto sealed = CreateSealedSegment(schema,
+                                          empty_index_meta,
+                                          3,
+                                          SegcoreConfig::default_config(),
+                                          layout == PkLayout::Sorted);
+        const auto status = LoadFieldData(sealed.get(), &load_info);
+        AssertInfo(status.error_code == Success, "{}", status.error_msg);
+        AssertInfo(is_int || sealed->num_chunk(pk) == std::ssize(kChunkRows),
+                   "the empty chunk was not kept");
+        if (layout == PkLayout::Indexed ||
+            layout == PkLayout::IndexedByBlocks) {
+            namespace consumer = milvus::test::consumer;
+            Config params;
+            params[index::SCALAR_INDEX_ENGINE_VERSION] =
+                layout == PkLayout::Indexed ? 6 : 7;
+            params["sort_block_rows"] = 1024;
+            auto info = consumer::MakeLoadIndexInfo(
+                consumer::BuildScalarReader<T>(pk,
+                                               pk_type,
+                                               index::ASCENDING_SORT,
+                                               kSegmentRows,
+                                               keys.data(),
+                                               nullptr,
+                                               params),
+                pk_type,
+                pk.get());
+            info.index_params[index::PK_INDEX_TYPE] =
+                index::PK_INDEX_TYPE_STL_SORT;
+            sealed->LoadIndex(info);
+            AssertInfo(dynamic_cast<ChunkedSegmentSealedImpl*>(sealed.get())
+                           ->HasPkIndex(),
+                       "the PK lookup index was not loaded");
+        }
+        segment = std::move(sealed);
+    }
+};
+
+// find_first_n returns the last passing row of each key in key order, except
+// that a plain segment returns every passing row.
+template <typename T>
+void
+CheckFindFirstN() {
+    std::vector<std::vector<bool>> selections;
+    std::mt19937_64 rng(11);
+    // A bitset can be shorter than the segment. The rows after it do not pass.
+    for (const int64_t size : {kSegmentRows, int64_t{300}, int64_t{195}}) {
+        for (const int percent : {0, 100, 1, 10, 50, 95}) {
+            auto& passing = selections.emplace_back(size);
+            for (int64_t row = 0; row < size; ++row) {
+                passing[row] = static_cast<int>(rng() % 100) < percent;
+            }
+        }
+    }
+    for (const int64_t row : {int64_t{0}, int64_t{200}, kSegmentRows - 1}) {
+        selections.emplace_back(kSegmentRows)[row] = true;
+    }
+
+    for (const auto layout : {PkLayout::Sorted,
+                              PkLayout::Indexed,
+                              PkLayout::IndexedByBlocks,
+                              PkLayout::Plain,
+                              PkLayout::Growing}) {
+        for (const int64_t distinct_keys : {kSegmentRows, kSegmentRows / 3}) {
+            const KeyedSegment<T> data(layout, distinct_keys);
+            for (const auto& passing : selections) {
+                BitsetType mask(passing.size(), true);
+                std::map<T, std::vector<int64_t>> rows_by_key;
+                for (int64_t row = 0; row < std::ssize(passing); ++row) {
+                    if (passing[row]) {
+                        mask.reset(row);
+                        auto& rows = rows_by_key[data.keys[row]];
+                        if (layout != PkLayout::Plain) {
+                            rows.clear();
+                        }
+                        rows.push_back(row);
+                    }
+                }
+                std::vector<int64_t> expected;
+                for (const auto& [_, rows] : rows_by_key) {
+                    expected.insert(expected.end(), rows.begin(), rows.end());
+                }
+                for (const int64_t limit : {-1, 0, 1, 2, 65, 200}) {
+                    SCOPED_TRACE(
+                        fmt::format("layout {} keys {} bits {} rows {} of {}",
+                                    static_cast<int>(layout),
+                                    distinct_keys,
+                                    passing.size(),
+                                    limit,
+                                    expected.size()));
+                    const auto [rows, more] =
+                        data.segment->find_first_n(limit, mask.view());
+                    const int64_t count =
+                        limit <= 0
+                            ? std::ssize(expected)
+                            : std::min<int64_t>(limit, std::ssize(expected));
+                    EXPECT_EQ(rows,
+                              std::vector(expected.begin(),
+                                          expected.begin() + count));
+                    EXPECT_EQ(more, count < std::ssize(expected));
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+TEST(FindFirstN, MatchesModelForInt64Keys) {
+    CheckFindFirstN<int64_t>();
+}
+
+TEST(FindFirstN, MatchesModelForVarcharKeys) {
+    CheckFindFirstN<std::string>();
 }
