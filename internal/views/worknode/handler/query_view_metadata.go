@@ -31,6 +31,9 @@ func EncodeQueryViewPChannelToOutgoingContext(ctx context.Context, pchannel type
 func DecodeQueryViewPChannelFromIncomingContext(ctx context.Context) (types.PChannelInfo, error) {
 	name := firstIncomingValue(ctx, queryViewPChannelNameMetadataKey)
 	if name == "" {
+		if _, ok := metadata.FromIncomingContext(ctx); !ok {
+			return types.PChannelInfo{}, status.NewInvalidArgument("query view pchannel metadata is missing")
+		}
 		return types.PChannelInfo{}, status.NewInvalidArgument("query view pchannel name is missing")
 	}
 	channel := types.PChannelInfo{Name: name}

@@ -54,6 +54,7 @@ func TestCallerLimitAndMetrics(t *testing.T) {
 	}
 	running := func() float64 { return testutil.ToFloat64(metrics.RunningCgoCallTotal.WithLabelValues(nodeID)) }
 
+	queued, a, b := samples(metrics.CGOQueueDuration, nodeID), samples(metrics.CGODuration, nodeID, "a"), samples(metrics.CGODuration, nodeID, "b")
 	c := newCGOCaller(nodeID, 2)
 	var wg sync.WaitGroup
 	release := make(chan struct{})
@@ -69,9 +70,21 @@ func TestCallerLimitAndMetrics(t *testing.T) {
 	c.call("b", func() {})
 
 	require.Zero(t, running())
-	require.EqualValues(t, 5, samples(metrics.CGOQueueDuration, nodeID))
-	require.EqualValues(t, 3, samples(metrics.CGODuration, nodeID, "a"))
-	require.EqualValues(t, 2, samples(metrics.CGODuration, nodeID, "b"))
+	require.Equal(t, queued+5, samples(metrics.CGOQueueDuration, nodeID))
+	require.Equal(t, a+3, samples(metrics.CGODuration, nodeID, "a"))
+	require.Equal(t, b+2, samples(metrics.CGODuration, nodeID, "b"))
+
+	// A call must not look its labels up again, which would recreate deleted series.
+	deleted := func() []bool {
+		return []bool{
+			metrics.CGOQueueDuration.DeleteLabelValues(nodeID),
+			metrics.RunningCgoCallTotal.DeleteLabelValues(nodeID),
+			metrics.CGODuration.DeleteLabelValues(nodeID, "a"),
+		}
+	}
+	require.Equal(t, []bool{true, true, true}, deleted())
+	c.call("a", func() {})
+	require.Equal(t, []bool{false, false, false}, deleted())
 }
 
 func TestFutureWithConcurrentReleaseAndCancel(t *testing.T) {

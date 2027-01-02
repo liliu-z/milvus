@@ -309,9 +309,13 @@ func TestQueryPlansShareViewsThatChange(t *testing.T) {
 	require.Positive(t, mirrored.Load())
 
 	last := viewAt(lastVersion, viewpb.QueryViewState_QueryViewStateUp)
-	lease, err := views.AcquireUpView(t.Context(), viewKey(last).ShardID, viewKey(last).QueryViewVersion)
+	lease, err := views.AcquireLatestUpView(t.Context(), viewKey(last).ShardID)
 	require.NoError(t, err)
 	defer lease.Release()
+	another, err := views.AcquireLatestUpView(t.Context(), viewKey(last).ShardID)
+	require.NoError(t, err)
+	defer another.Release()
+	require.Same(t, lease.View, another.View, "plans must share the published View")
 	require.True(t, proto.Equal(last, lease.View), "plans must leave the published View unchanged")
 }
 

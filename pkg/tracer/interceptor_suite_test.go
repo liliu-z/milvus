@@ -40,12 +40,11 @@ import (
 const testMethod = "/milvus.proto.view.ViewQueryService/SearchOnViewStream"
 
 // useProvider installs a tracer provider sampling at ratio, as SetTracerProvider does.
-func useProvider(t testing.TB, ratio float64) *tracetest.SpanRecorder {
+func useProvider(t testing.TB, ratio float64, processor sdk.SpanProcessor) {
 	t.Helper()
-	recorder := tracetest.NewSpanRecorder()
 	tp := sdk.NewTracerProvider(
 		sdk.WithSampler(newClientRequestIDSampler(sdk.TraceIDRatioBased(ratio))),
-		sdk.WithSpanProcessor(recorder),
+		sdk.WithSpanProcessor(processor),
 	)
 	prevProvider, prevPropagator := otel.GetTracerProvider(), otel.GetTextMapPropagator()
 	otel.SetTracerProvider(tp)
@@ -54,7 +53,6 @@ func useProvider(t testing.TB, ratio float64) *tracetest.SpanRecorder {
 		otel.SetTracerProvider(prevProvider)
 		otel.SetTextMapPropagator(prevPropagator)
 	})
-	return recorder
 }
 
 func testConn(t testing.TB) *grpc.ClientConn {
@@ -123,7 +121,8 @@ func TestClientInterceptorsPropagateLikeOtelgrpc(t *testing.T) {
 		}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			recorder := useProvider(t, test.ratio)
+			recorder := tracetest.NewSpanRecorder()
+			useProvider(t, test.ratio, recorder)
 			cc := testConn(t)
 			member, err := baggage.NewMember("tenant", "a")
 			require.NoError(t, err)
@@ -153,6 +152,8 @@ func TestClientInterceptorsPropagateLikeOtelgrpc(t *testing.T) {
 				if parentSC := trace.SpanContextFromContext(ctx); parentSC.IsValid() {
 					assert.Equal(t, parentSC.TraceID(), old.TraceID())
 					assert.Equal(t, parentSC.TraceID(), got.TraceID())
+					// Only an unsampled local parent goes out itself, without a client span.
+					assert.Equal(t, !parentSC.IsRemote() && !parentSC.IsSampled(), parentSC.SpanID() == got.SpanID())
 				}
 				assert.Len(t, after[i].Get("traceparent"), 1)
 				// Trace and span IDs are generated per call; everything else must match.
@@ -174,7 +175,8 @@ func TestStatsHandlerSkipsOnlyUnrecordedSpans(t *testing.T) {
 		if sampled {
 			flags = "-01"
 		}
-		recorder := useProvider(t, 0)
+		recorder := tracetest.NewSpanRecorder()
+		useProvider(t, 0, recorder)
 		NotifyTracerProviderUpdated()
 		handler := GetDynamicOtelGrpcServerStatsHandler()
 
@@ -190,7 +192,7 @@ func TestStatsHandlerSkipsOnlyUnrecordedSpans(t *testing.T) {
 			assert.Zero(t, testing.AllocsPerRun(100, func() { handler.HandleRPC(ctx, event) }))
 		}
 
-		useProvider(t, 0)
+		useProvider(t, 0, tracetest.NewSpanRecorder())
 		NotifyTracerProviderUpdated()
 		handler.HandleRPC(ctx, &stats.End{Error: errors.New("failed")})
 
@@ -212,7 +214,7 @@ func BenchmarkClientInterceptor(b *testing.B) {
 			name, ratio = "sampled", 1.0
 		}
 		b.Run(name, func(b *testing.B) {
-			useProvider(b, ratio)
+			useProvider(b, ratio, sdk.NewSimpleSpanProcessor(tracetest.NewNoopExporter()))
 			cc := testConn(b)
 			ctx := metadata.AppendToOutgoingContext(context.Background(), "mlog-s-module", "proxy", "milvus-query-view-pchannel", "by-dev-rootcoord-dml_0")
 			ctx, _ = otel.Tracer("bench").Start(ctx, "Proxy-Search")
