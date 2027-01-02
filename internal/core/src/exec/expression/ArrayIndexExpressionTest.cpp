@@ -12,6 +12,8 @@
 #include <boost/container/vector.hpp>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -587,6 +589,209 @@ TEST(ArrayIndexExpressionRegression,
                 << "nested=" << nested_index << ", mixed row=" << row;
             EXPECT_EQ(indexed_mixed_values[row], raw_mixed_values[row])
                 << "nested=" << nested_index << ", mixed row=" << row;
+        }
+    }
+}
+
+namespace {
+
+// A plan carries every integer literal as int64, whatever the element type is,
+// so a literal can lie outside of what an INT8/INT16/INT32 element can hold.
+template <typename T>
+class NarrowArrayLiteralTest : public ::testing::Test {};
+
+using NarrowElementTypes = ::testing::Types<int8_t, int16_t, int32_t>;
+TYPED_TEST_SUITE(NarrowArrayLiteralTest, NarrowElementTypes);
+
+struct NarrowArraySegments {
+    // Before the segments, so that they release their columns first.
+    test::expr_index::RawFieldFiles raw_files;
+    FieldId field_id;
+    SegmentSealedUPtr raw;
+    SegmentSealedUPtr indexed;
+};
+
+template <typename T>
+void
+LoadNarrowArraySegments(const std::vector<boost::container::vector<T>>& rows,
+                        const uint8_t* validity,
+                        const std::string& index_type,
+                        bool nested,
+                        NarrowArraySegments& out) {
+    constexpr auto kElementType = index::CppDataType<T>();
+    auto schema = std::make_shared<Schema>();
+    out.field_id = schema->AddDebugArrayField(
+        nested ? "structA[array]" : "array", kElementType, true);
+    auto field = ArrayField(rows, true, validity);
+    auto raw_info = out.raw_files.Prepare(out.field_id, {field});
+    out.raw = CreateSealedSegment(schema);
+    out.raw->LoadFieldData(raw_info);
+    out.indexed = CreateSealedSegment(schema);
+    out.indexed->LoadFieldData(raw_info);
+    test::expr_index::InstallIndex(
+        *out.indexed,
+        out.field_id,
+        DataType::ARRAY,
+        test::expr_index::BuildIndex(out.field_id,
+                                     DataType::ARRAY,
+                                     index_type,
+                                     {field},
+                                     Config::object(),
+                                     kElementType,
+                                     nested),
+        kElementType);
+}
+
+// Evaluates `expression` with and without the index. Both must return
+// `expected` (the matching rows), and false plus "not valid" for a null row.
+void
+ExpectSameRowsWithAndWithoutIndex(const NarrowArraySegments& segments,
+                                  const expr::TypedExprPtr& expression,
+                                  const std::vector<bool>& valid_rows,
+                                  const std::vector<size_t>& expected,
+                                  const std::string& label) {
+    const auto row_count = static_cast<int64_t>(valid_rows.size());
+    ASSERT_TRUE(milvus::test::CanExprExecuteAllAtOnce(
+        expression, segments.indexed.get(), row_count))
+        << label << ": the index is not used";
+    ASSERT_FALSE(milvus::test::CanExprExecuteAllAtOnce(
+        expression, segments.raw.get(), row_count))
+        << label;
+    for (const auto* segment : {segments.raw.get(), segments.indexed.get()}) {
+        auto evaluated =
+            milvus::test::EvalExprInBatches(expression, segment, row_count);
+        TargetBitmapView values(evaluated.result->GetRawData(), row_count);
+        TargetBitmapView validity(evaluated.result->GetValidRawData(),
+                                  row_count);
+        std::vector<size_t> matched;
+        for (int64_t row = 0; row < row_count; ++row) {
+            EXPECT_EQ(validity[row], valid_rows[row])
+                << label << ", row=" << row;
+            if (values[row]) {
+                matched.push_back(row);
+            }
+        }
+        EXPECT_EQ(matched, expected)
+            << label << (segment == segments.raw.get() ? ", scan" : ", index");
+    }
+}
+
+}  // namespace
+
+TYPED_TEST(NarrowArrayLiteralTest, LiteralOutsideElementTypeMatchesNothing) {
+    using T = TypeParam;
+    constexpr int64_t kMax = std::numeric_limits<T>::max();
+    constexpr int64_t kMin = std::numeric_limits<T>::min();
+    // Truncating this one to T gives 0.
+    constexpr int64_t kWraps = 2 * (kMax + 1);
+    constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+    constexpr int64_t kInt64Min = std::numeric_limits<int64_t>::min();
+
+    const std::vector<boost::container::vector<T>> rows = {
+        {0},
+        {},
+        {},  // null
+        {1},
+        {0, 1},
+        {std::numeric_limits<T>::max(), std::numeric_limits<T>::min()},
+        {-1, 2},
+        {0, 0},
+    };
+    const std::vector<bool> valid_rows = {
+        true, true, false, true, true, true, true, true};
+    const uint8_t validity = 0xFB;
+
+    using Op = proto::plan::JSONContainsExpr_JSONOp;
+    constexpr auto kContains = proto::plan::JSONContainsExpr_JSONOp_Contains;
+    constexpr auto kAny = proto::plan::JSONContainsExpr_JSONOp_ContainsAny;
+    constexpr auto kAll = proto::plan::JSONContainsExpr_JSONOp_ContainsAll;
+    struct ContainsCase {
+        Op op;
+        std::vector<int64_t> literals;
+        std::vector<size_t> expected;
+    };
+    const std::vector<ContainsCase> contains_cases = {
+        {kContains, {0}, {0, 4, 7}},
+        {kContains, {kMax}, {5}},
+        {kContains, {kMin}, {5}},
+        {kContains, {kWraps}, {}},
+        {kContains, {kMax + 1}, {}},
+        {kContains, {kMin - 1}, {}},
+        {kContains, {kInt64Max}, {}},
+        {kContains, {kInt64Min}, {}},
+        {kAny, {0, 1}, {0, 3, 4, 7}},
+        {kAny, {kWraps}, {}},
+        {kAny, {kWraps, kMin - 1}, {}},
+        {kAny, {kWraps, 1}, {3, 4}},
+        {kAny, {0, kMax + 1}, {0, 4, 7}},
+        {kAll, {0, 1}, {4}},
+        {kAll, {kWraps}, {}},
+        {kAll, {0, kWraps}, {}},
+        {kAll, {kMax + 1, 1}, {}},
+        {kAll, {kWraps, kMin - 1}, {}},
+    };
+    struct EqualCase {
+        proto::plan::OpType op;
+        std::vector<int64_t> literal;
+        std::vector<size_t> expected;
+    };
+    const std::vector<EqualCase> equal_cases = {
+        {proto::plan::OpType::Equal, {0}, {0}},
+        {proto::plan::OpType::Equal, {kWraps}, {}},
+        {proto::plan::OpType::Equal, {0, kWraps}, {}},
+        {proto::plan::OpType::NotEqual, {kWraps}, {0, 1, 3, 4, 5, 6, 7}},
+        {proto::plan::OpType::NotEqual, {0, kWraps}, {0, 1, 3, 4, 5, 6, 7}},
+    };
+
+    // Smaller than the row count, so later batches read the cached bitmap.
+    milvus::test::ExprBatchSizeGuard batch_size_guard(3);
+    struct IndexCase {
+        std::string type;
+        bool nested;
+    };
+    for (const auto& index_case :
+         std::vector<IndexCase>{{index::INVERTED_INDEX_TYPE, false},
+                                {index::BITMAP_INDEX_TYPE, false},
+                                {index::INVERTED_INDEX_TYPE, true}}) {
+        NarrowArraySegments segments;
+        LoadNarrowArraySegments<T>(
+            rows, &validity, index_case.type, index_case.nested, segments);
+        const expr::ColumnInfo column(segments.field_id,
+                                      DataType::ARRAY,
+                                      index::CppDataType<T>(),
+                                      {},
+                                      true);
+        const auto where =
+            index_case.type + (index_case.nested ? " nested " : " ");
+        for (const auto& c : contains_cases) {
+            std::vector<proto::plan::GenericValue> literals(c.literals.size());
+            for (size_t i = 0; i < literals.size(); ++i) {
+                literals[i].set_int64_val(c.literals[i]);
+            }
+            ExpectSameRowsWithAndWithoutIndex(
+                segments,
+                std::make_shared<expr::JsonContainsExpr>(
+                    column, c.op, true, literals),
+                valid_rows,
+                c.expected,
+                where + proto::plan::JSONContainsExpr_JSONOp_Name(c.op) +
+                    ::testing::PrintToString(c.literals));
+        }
+        if (index_case.type == index::BITMAP_INDEX_TYPE) {
+            continue;  // Array equality does not use a BITMAP index.
+        }
+        for (const auto& c : equal_cases) {
+            ExpectSameRowsWithAndWithoutIndex(
+                segments,
+                std::make_shared<expr::UnaryRangeFilterExpr>(
+                    column,
+                    c.op,
+                    MakeInt64ArrayValue(c.literal),
+                    std::vector<proto::plan::GenericValue>{}),
+                valid_rows,
+                c.expected,
+                where + proto::plan::OpType_Name(c.op) +
+                    ::testing::PrintToString(c.literal));
         }
     }
 }
