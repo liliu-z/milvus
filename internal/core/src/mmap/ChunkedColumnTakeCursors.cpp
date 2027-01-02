@@ -420,6 +420,33 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
         return data_type_;
     }
 
+    std::optional<FixedWidthGather>
+    GetFixedWidthGather(size_t value_width) const override {
+        if constexpr (HasCandidateMask || PinPolicy != TakePinPolicy::Batch) {
+            return std::nullopt;
+        } else {
+            if (filter_ != nullptr || !IsFixedWidthTargetType(target_type_)) {
+                return std::nullopt;
+            }
+            FixedWidthGather gather;
+            gather.cells.reserve(batch_->cells.size());
+            for (const auto& cell : batch_->cells) {
+                const auto* chunk =
+                    dynamic_cast<const FixedWidthChunk*>(cell.chunk);
+                if (chunk == nullptr ||
+                    chunk->Span().element_sizeof() != value_width) {
+                    return std::nullopt;
+                }
+                gather.cells.push_back(
+                    {chunk->Data(),
+                     nullable_ ? chunk->Validity() : ValidityView{}});
+            }
+            gather.cell_indices = batch_->cell_indices.data();
+            gather.cell_offsets = batch_->cell_offsets.data();
+            return gather;
+        }
+    }
+
     std::vector<int64_t>
     PlanBatch() {
         auto& batch = batch_.emplace();

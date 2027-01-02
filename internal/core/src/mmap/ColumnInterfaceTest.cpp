@@ -2380,6 +2380,71 @@ TYPED_TEST(ColumnInterfaceTest,
     }
 }
 
+TYPED_TEST(ColumnInterfaceTest, FixedWidthGatherMatchesItemAccess) {
+    for (const bool nullable : {false, true}) {
+        ColumnSpec spec{
+            {3, 1, 4},
+            {{true, false, true}, {false}, {true, false, true, true}},
+            nullable};
+        spec.data_type = DataType::INT32;
+        spec.dense_nullable_payload = true;
+        auto fx = TypeParam::Create(spec);
+        const int64_t offsets[]{7, 0, 5, 3, 7, 2, 1, 4, 6, 0};
+        constexpr int64_t kCount = std::size(offsets);
+        const auto open = [&](TakePinPolicy policy,
+                              detail::ColumnFilterPtr filter,
+                              const TargetBitmapView* candidates) {
+            return fx.column->Take(nullptr,
+                                   {OffsetView::From(offsets, kCount),
+                                    TargetType::Int32,
+                                    std::move(filter),
+                                    policy,
+                                    candidates});
+        };
+        auto take = open(TakePinPolicy::Batch, nullptr, nullptr);
+        ASSERT_NE(take, nullptr);
+        const auto pins = fx.pin_requests->size();
+        const auto reads = fx.cell_reads->size();
+        const auto gather = take->GetFixedWidthGather(sizeof(int32_t));
+        ASSERT_TRUE(gather.has_value());
+        const auto items = take->template Access<int32_t>();
+        for (int64_t i = 0; i < kCount; ++i) {
+            const auto& cell = gather->cells[gather->cell_indices[i]];
+            const auto row = gather->cell_offsets[i];
+            const auto item = items[i];
+            ASSERT_EQ(!cell.validity || cell.validity[row], item.is_valid);
+            if (item.is_valid) {
+                int32_t value;
+                std::memcpy(
+                    &value, cell.values + row * sizeof(value), sizeof(value));
+                EXPECT_EQ(value, *item.value);
+                EXPECT_EQ(value, offsets[i]);
+            }
+        }
+        // It only exposes what Take already pinned.
+        EXPECT_EQ(fx.pin_requests->size(), pins);
+        EXPECT_EQ(fx.cell_reads->size(), reads);
+
+        // Every case that needs work per item is left to the accessor.
+        EXPECT_FALSE(take->GetFixedWidthGather(sizeof(int64_t)).has_value());
+        EXPECT_FALSE(open(TakePinPolicy::CurrentCell, nullptr, nullptr)
+                         ->GetFixedWidthGather(sizeof(int32_t))
+                         .has_value());
+        auto filter = std::make_shared<const detail::ColumnFilter>(
+            detail::ColumnFilter::MetricsSource::PreloadedStatistics,
+            [](int64_t cell_id) { return cell_id == 2; });
+        EXPECT_FALSE(open(TakePinPolicy::Batch, filter, nullptr)
+                         ->GetFixedWidthGather(sizeof(int32_t))
+                         .has_value());
+        TargetBitmap candidates(kCount, true);
+        candidates.set(3, false);
+        const auto view = candidates.view();
+        EXPECT_FALSE(open(TakePinPolicy::Batch, nullptr, &view)
+                         ->GetFixedWidthGather(sizeof(int32_t))
+                         .has_value());
+    }
+}
+
 TYPED_TEST(ColumnInterfaceTest,
            BatchTakeValidatesBeforePinAndDoesNotPinEmptyInput) {
     ColumnSpec spec{{2, 2}, {}, false};

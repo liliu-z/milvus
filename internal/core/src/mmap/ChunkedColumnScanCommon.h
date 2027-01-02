@@ -290,6 +290,22 @@ struct TakeBatch {
     int64_t size = 0;
 };
 
+// Addresses of every value of a fixed-width request, for a caller that copies
+// them all in one loop. The value at position i starts at
+// cells[cell_indices[i]].values + cell_offsets[i] * (width of the value), may be
+// unaligned, and must not be read when the Cell's validity marks row
+// cell_offsets[i] as null. The addresses belong to the TakeResult.
+struct FixedWidthGather {
+    struct Cell {
+        const char* values = nullptr;
+        // Empty when every row of the Cell is valid.
+        ValidityView validity;
+    };
+    std::vector<Cell> cells;
+    const int64_t* cell_indices = nullptr;
+    const int64_t* cell_offsets = nullptr;
+};
+
 template <typename T>
 struct TakeItem {
     std::optional<T> value;
@@ -339,6 +355,14 @@ class TakeResult {
         ThrowInfo(ErrorCode::NotImplemented,
                   "batched View access is unavailable for take target {}",
                   static_cast<int>(GetTargetType()));
+    }
+
+    // Set only when all requested Cells are already pinned, hold plain
+    // value_width-byte values, and no candidate mask or data filter applies.
+    // Otherwise callers read item by item through Access().
+    virtual std::optional<FixedWidthGather>
+    GetFixedWidthGather(size_t value_width) const {
+        return std::nullopt;
     }
 
     // A non-owning type-checked view over this result for a bounded caller

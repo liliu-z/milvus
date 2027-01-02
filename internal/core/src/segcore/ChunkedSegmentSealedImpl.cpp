@@ -378,6 +378,30 @@ CopyTakenValues(const ColumnInterface::TakeResult& take,
                 CopyValue&& copy_value,
                 SetValidity&& set_validity) {
     const auto items = take.Access<T>();
+    if constexpr (std::is_arithmetic_v<T>) {
+        // The rows of a selective query are far apart, so nearly every value
+        // read misses the cache. Keep the loop free of calls: the CPU then
+        // has many of those reads in flight instead of waiting for each one.
+        if (const auto gather = take.GetFixedWidthGather(sizeof(T))) {
+            const auto size = items.Size();
+            const auto* cells = gather->cells.data();
+            const auto* cell_indices = gather->cell_indices;
+            const auto* cell_offsets = gather->cell_offsets;
+            for (int64_t i = 0; i < size; ++i) {
+                const auto& cell = cells[cell_indices[i]];
+                const auto row = cell_offsets[i];
+                const bool valid = !cell.validity || cell.validity[row];
+                set_validity(i, valid);
+                if (valid) {
+                    T value;
+                    std::memcpy(
+                        &value, cell.values + row * sizeof(T), sizeof(T));
+                    copy_value(i, value);
+                }
+            }
+            return;
+        }
+    }
     for (int64_t i = 0; i < items.Size(); ++i) {
         const auto item = items[i];
         set_validity(i, item.is_valid);
