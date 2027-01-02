@@ -16,6 +16,7 @@
 
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <memory>
@@ -1042,6 +1043,274 @@ TEST(StrictGroupPerGroupTest, IsolatedFiltersReuseStorageAndKeepShortResults) {
             }
         }
     }
+}
+
+namespace {
+
+// Runs a strict per-group search for three groups of three rows over a fake
+// iterator, and reports how the groups were completed.
+struct ContinuationRun {
+    std::vector<int64_t> offsets;
+    // Rows requested from each filtered search.
+    std::vector<int64_t> filtered_searches;
+    bool membership_built = false;
+    // First row the original iterator would return next.
+    std::optional<int64_t> next_row;
+};
+
+ContinuationRun
+RunContinuation(const std::vector<int64_t>& labels,
+                const std::vector<std::pair<int64_t, float>>& candidates,
+                const TargetBitmap& invalid,
+                int64_t max_group_size = 0) {
+    gflags::FlagSaver restore_flags;
+    gflags::SetCommandLineOption("minloglevel", "0");
+    gflags::SetCommandLineOption("v", "5");
+    StrictGroupLogSink sink;
+    google::AddLogSink(&sink);
+    Defer remove_sink([&] { google::RemoveLogSink(&sink); });
+
+    const int64_t rows = labels.size();
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto field = schema->AddDebugField("group", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto data = segcore::DataGen(schema, rows);
+    for (auto& column : *data.raw_->mutable_fields_data()) {
+        if (column.field_id() == field.get()) {
+            auto* values = column.mutable_scalars()->mutable_long_data();
+            for (int64_t i = 0; i < rows; ++i) {
+                values->set_data(i, labels[i]);
+            }
+        }
+    }
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+
+    ContinuationRun run;
+    SearchResult result;
+    result.total_nq_ = 1;
+    result.total_data_cnt_ = rows;
+    auto iterator = MakeSequenceVectorIterator(candidates, BitsetView(invalid));
+    result.vector_iterators_ =
+        std::vector<std::shared_ptr<VectorIterator>>{iterator};
+    result.SetVectorSearchProvider(
+        BitsetView(invalid),
+        [&](const BitsetView& filter, int64_t topk, SearchResult& batch) {
+            run.filtered_searches.push_back(topk);
+            for (auto [row, distance] : candidates) {
+                if (!filter.test(row) && batch.seg_offsets_.size() < topk) {
+                    batch.seg_offsets_.push_back(row);
+                    batch.distances_.push_back(distance);
+                }
+            }
+        });
+    SearchInfo info;
+    info.topk_ = 3;
+    info.group_size_ = 3;
+    info.max_group_size_ = max_group_size;
+    info.strict_group_size_ = true;
+    info.group_by_field_ids_ = {field};
+    info.metric_type_ = knowhere::metric::L2;
+    std::vector<GroupByValueType> groups;
+    std::vector<float> distances;
+    std::vector<size_t> prefix;
+    SearchSingleGroup(nullptr,
+                      *result.vector_iterators_,
+                      info,
+                      groups,
+                      *segment,
+                      run.offsets,
+                      distances,
+                      prefix,
+                      &result);
+    for (const auto& record : sink.records) {
+        run.membership_built |= record["stage"] == "per_group_membership_ready";
+    }
+    if (iterator->HasNext()) {
+        run.next_row = iterator->Next()->first;
+    }
+    return run;
+}
+
+// 131072 eligible rows allow 256 more candidates, with a check every 16.
+constexpr int64_t kContinuationRows = 131072;
+
+std::vector<std::pair<int64_t, float>>
+CandidatesInRowOrder() {
+    std::vector<std::pair<int64_t, float>> candidates;
+    for (int64_t i = 0; i < kContinuationRows; ++i) {
+        candidates.emplace_back(i, static_cast<float>(i));
+    }
+    return candidates;
+}
+
+// Twelve groups, so rows 0-2 lock groups 0-2 and row 26 completes them.
+std::vector<int64_t>
+DenseLabels() {
+    std::vector<int64_t> labels(kContinuationRows);
+    for (int64_t i = 0; i < kContinuationRows; ++i) {
+        labels[i] = i % 12;
+    }
+    return labels;
+}
+
+}  // namespace
+
+TEST(StrictGroupContinuationTest, DenseGroupsNeverReadTheWholeField) {
+    auto run = RunContinuation(DenseLabels(),
+                               CandidatesInRowOrder(),
+                               TargetBitmap(kContinuationRows, false));
+    EXPECT_FALSE(run.membership_built);
+    EXPECT_TRUE(run.filtered_searches.empty());
+    EXPECT_EQ(run.offsets,
+              (std::vector<int64_t>{0, 1, 2, 12, 13, 14, 24, 25, 26}));
+    // 27 candidates completed the groups, four times as many settle them.
+    EXPECT_EQ(run.next_row, 4 * 27);
+}
+
+TEST(StrictGroupContinuationTest, LateCloserRowsReplaceFartherOnes) {
+    const auto labels = DenseLabels();
+    auto candidates = CandidatesInRowOrder();
+    // The iterator returns two close rows only after their groups are full:
+    // row 36 (group 0) and row 50 (group 2, the last one completed).
+    candidates[36].second = 0.5F;
+    candidates[50].second = 0.25F;
+    auto run = RunContinuation(
+        labels, candidates, TargetBitmap(kContinuationRows, false));
+    EXPECT_FALSE(run.membership_built);
+    EXPECT_EQ(run.offsets,
+              (std::vector<int64_t>{0, 50, 36, 1, 2, 12, 13, 14, 25}));
+
+    // A hybrid search keeps more than group_size rows of every group.
+    run = RunContinuation(
+        labels, candidates, TargetBitmap(kContinuationRows, false), 4);
+    EXPECT_EQ(
+        run.offsets,
+        (std::vector<int64_t>{0, 50, 36, 1, 2, 12, 13, 14, 24, 25, 26, 37}));
+}
+
+TEST(StrictGroupContinuationTest, RareGroupsStopAtFirstPaceCheck) {
+    // Groups 0-2 have two more rows each, at the far end of the segment.
+    std::vector<int64_t> labels(kContinuationRows, 99);
+    for (int64_t i = 0; i < 3; ++i) {
+        labels[i] = i;
+        labels[kContinuationRows - 1 - i] = i;
+        labels[kContinuationRows - 4 - i] = i;
+    }
+    auto run = RunContinuation(
+        labels, CandidatesInRowOrder(), TargetBitmap(kContinuationRows, false));
+    EXPECT_TRUE(run.membership_built);
+    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{3, 3, 3}));
+    std::vector<int64_t> expected{0, 1, 2};
+    for (int64_t i = kContinuationRows - 6; i < kContinuationRows; ++i) {
+        expected.push_back(i);
+    }
+    EXPECT_EQ(run.offsets, expected);
+    EXPECT_EQ(run.next_row, 3 + 16);
+}
+
+TEST(StrictGroupContinuationTest, OnlyUnfinishedGroupsAreSearched) {
+    // Groups 0 and 1 are dense, group 2 has two rows near the end.
+    auto labels = DenseLabels();
+    std::replace(labels.begin(), labels.end(), 2, 99);
+    labels[2] = 2;
+    labels[kContinuationRows - 1] = labels[kContinuationRows - 2] = 2;
+    auto run = RunContinuation(
+        labels, CandidatesInRowOrder(), TargetBitmap(kContinuationRows, false));
+    EXPECT_TRUE(run.membership_built);
+    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{3}));
+    EXPECT_EQ(run.offsets,
+              (std::vector<int64_t>{0,
+                                    1,
+                                    2,
+                                    12,
+                                    13,
+                                    24,
+                                    25,
+                                    kContinuationRows - 2,
+                                    kContinuationRows - 1}));
+    // Four of the six missing rows are on pace for 2/3 of the budget, which
+    // the check after 176 candidates is the first to exceed.
+    EXPECT_EQ(run.next_row, 3 + 176);
+}
+
+TEST(StrictGroupContinuationTest, LateFilledGroupIsSearchedAgain) {
+    // Group 0 fills at once, group 1 shortly before the rare group 2 ends the
+    // continuation. A closer row of group 1 would be returned much later.
+    std::vector<int64_t> labels(kContinuationRows, 99);
+    auto candidates = CandidatesInRowOrder();
+    labels[0] = labels[3] = labels[4] = 0;
+    labels[1] = labels[90] = labels[95] = labels[1000] = 1;
+    labels[2] = 2;
+    labels[kContinuationRows - 1] = labels[kContinuationRows - 2] = 2;
+    candidates[1000].second = 1.5F;
+    auto run = RunContinuation(
+        labels, candidates, TargetBitmap(kContinuationRows, false));
+    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{3, 3}));
+    EXPECT_EQ(run.offsets,
+              (std::vector<int64_t>{0,
+                                    1,
+                                    1000,
+                                    2,
+                                    3,
+                                    4,
+                                    90,
+                                    kContinuationRows - 2,
+                                    kContinuationRows - 1}));
+}
+
+TEST(StrictGroupContinuationTest, LongDiscoveryIsNotContinued) {
+    // The third group is found only after 300 candidates, more than the budget.
+    // Settling groups filled after that would take many times as many.
+    std::vector<int64_t> labels(kContinuationRows);
+    for (int64_t i = 0; i < kContinuationRows; ++i) {
+        labels[i] = i < 299 ? i % 2 : i % 3;
+    }
+    auto run = RunContinuation(
+        labels, CandidatesInRowOrder(), TargetBitmap(kContinuationRows, false));
+    EXPECT_TRUE(run.membership_built);
+    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{2}));
+    EXPECT_EQ(run.offsets,
+              (std::vector<int64_t>{0, 1, 2, 3, 4, 5, 299, 302, 305}));
+    EXPECT_EQ(run.next_row, 300);
+
+    // Found within the budget, but filled only beyond it.
+    for (int64_t i = 0; i < kContinuationRows; ++i) {
+        labels[i] = i % 2;
+    }
+    labels[250] = labels[255] = labels[258] = 2;
+    run = RunContinuation(
+        labels, CandidatesInRowOrder(), TargetBitmap(kContinuationRows, false));
+    EXPECT_TRUE(run.membership_built);
+    EXPECT_EQ(run.offsets,
+              (std::vector<int64_t>{0, 1, 2, 3, 4, 5, 250, 255, 258}));
+    EXPECT_EQ(run.next_row, 259);
+}
+
+TEST(StrictGroupContinuationTest, ExhaustedIteratorSettlesFullGroups) {
+    auto candidates = CandidatesInRowOrder();
+    candidates.resize(30);
+    auto run = RunContinuation(
+        DenseLabels(), candidates, TargetBitmap(kContinuationRows, false));
+    EXPECT_FALSE(run.membership_built);
+    EXPECT_EQ(run.offsets,
+              (std::vector<int64_t>{0, 1, 2, 12, 13, 14, 24, 25, 26}));
+    EXPECT_EQ(run.next_row, std::nullopt);
+}
+
+TEST(StrictGroupContinuationTest, SelectiveFilterShrinksTheBudget) {
+    // Fewer than 8192 eligible rows: no candidate is read after discovery, and
+    // only the missing rows are searched for.
+    TargetBitmap invalid(kContinuationRows, false);
+    for (int64_t i = 8191; i < kContinuationRows; ++i) {
+        invalid[i] = true;
+    }
+    auto run = RunContinuation(DenseLabels(), CandidatesInRowOrder(), invalid);
+    EXPECT_TRUE(run.membership_built);
+    EXPECT_EQ(run.filtered_searches, (std::vector<int64_t>{2, 2, 2}));
+    EXPECT_EQ(run.offsets,
+              (std::vector<int64_t>{0, 1, 2, 12, 13, 14, 24, 25, 26}));
+    EXPECT_EQ(run.next_row, 3);
 }
 
 class StrictGroupPerGroupPaddingTest

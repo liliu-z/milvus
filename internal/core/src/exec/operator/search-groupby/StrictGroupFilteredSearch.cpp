@@ -18,7 +18,9 @@
 #include <chrono>
 #include <atomic>
 #include <limits>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "common/Tracer.h"
 #include "common/Consts.h"
@@ -100,6 +102,23 @@ struct GroupByMap {
         return std::max(0, group_size_ - GetGroupResultCount(group));
     }
 
+    // Entities missing from the groups found so far.
+    int64_t
+    GetRemainingSize() const {
+        int64_t remaining = 0;
+        for (const auto& group : group_order_) {
+            remaining += GetRemainingGroupSize(group);
+        }
+        return remaining;
+    }
+
+    // Changes how many entities Push accepts per group, and returns the
+    // previous limit.
+    int
+    SetKeptGroupSize(int kept_group_size) {
+        return std::exchange(kept_group_size_, kept_group_size);
+    }
+
     bool
     IsGroupFull(const GroupKey& group) const {
         auto it = group_map_.find(group);
@@ -124,11 +143,22 @@ struct GroupByMap {
             return false;
         }
 
-        it->second += 1;
-        if (it->second == group_size_) {
+        Count(it->second);
+        return true;
+    }
+
+    // Counts an entity of a locked group, whatever the limit of Push.
+    void
+    Accept(const GroupKey& group) {
+        Count(group_map_.at(group));
+    }
+
+ private:
+    void
+    Count(int& accepted) {
+        if (++accepted == group_size_) {
             enough_group_count_ += 1;
         }
-        return true;
     }
 };
 
@@ -165,8 +195,10 @@ class GroupByResultCollector {
         return results_.size();
     }
 
+    // Appends the closest kept_group_size results of every group.
     void
     SortAndAppend(const knowhere::MetricType& metrics_type,
+                  int64_t kept_group_size,
                   std::vector<GroupByValueType>& group_by_values,
                   std::vector<int64_t>& offsets,
                   std::vector<float>& distances) {
@@ -176,7 +208,11 @@ class GroupByResultCollector {
         };
         std::sort(results_.begin(), results_.end(), comparator);
 
+        std::unordered_map<GroupKey, int64_t> appended;
         for (auto& result : results_) {
+            if (++appended[std::get<2>(result)] > kept_group_size) {
+                continue;
+            }
             offsets.emplace_back(std::get<0>(result));
             distances.emplace_back(std::get<1>(result));
             group_by_values.emplace_back(std::move(std::get<2>(result)));
@@ -369,6 +405,106 @@ ConsumeGroupByIteratorUntil(
     return candidates;
 }
 
+// Completing the groups one by one reads the group-by field of every row and
+// then runs one filtered search per group. When the groups are dense, the
+// original iterator completes them after a few hundred more candidates. It is
+// read on for as long as the groups fill at a pace that completes them within
+// one candidate per kRowsPerContinuedCandidate eligible rows. The pace is
+// checked every 1/kContinuationPaceChecks of that budget, which is therefore
+// all that is spent on groups too rare to be completed this way. Counting
+// eligible rows covers a selective filter, under which the iterator has to pass
+// over excluded rows to return one candidate.
+constexpr int64_t kRowsPerContinuedCandidate = 512;
+constexpr int64_t kContinuationPaceChecks = 16;
+// The iterator is only roughly ordered and can return a row after farther ones.
+// A group is settled, i.e. its closest rows are taken as found, once this many
+// times the candidates that filled it have been read. This is only worth reading
+// for groups filled within the budget.
+constexpr int64_t kSettledCandidateRatio = 4;
+
+template <typename T>
+struct StrictGroupContinuation {
+    size_t candidates = 0;
+    // Groups to complete one by one.
+    std::vector<std::optional<T>> unsettled;
+};
+
+// Keeps every row read for a locked group, so that a late one can replace a
+// farther one when the closest rows of each group are selected at the end.
+template <typename T>
+StrictGroupContinuation<T>
+ContinueWhileOnPace(const std::shared_ptr<VectorIterator>& iterator,
+                    const std::shared_ptr<DataGetter<T>>& data_getter,
+                    GroupByMap<T>& group_map,
+                    GroupByResultCollector<T>& collector,
+                    int64_t phase1_candidates,
+                    int64_t eligible_rows) {
+    StrictGroupContinuation<T> result;
+    for (const auto& group : group_map.GetGroupOrder()) {
+        if (!group_map.IsGroupFull(group)) {
+            result.unsettled.emplace_back(group);
+        }
+    }
+    const int64_t budget = eligible_rows / kRowsPerContinuedCandidate;
+    const int64_t step = budget / kContinuationPaceChecks;
+    if (step <= 0 || phase1_candidates > budget) {
+        // Reading the field of so few rows is cheap, or no group can settle.
+        return result;
+    }
+
+    const int kept_group_size =
+        group_map.SetKeptGroupSize(std::numeric_limits<int>::max());
+    const int64_t missing = group_map.GetRemainingSize();
+    // Candidates read when the group was first seen full, 0 before that.
+    std::vector<int64_t> full_at(result.unsettled.size(), 0);
+    int64_t candidates = 0;
+    bool on_pace = true;
+    while (on_pace && !group_map.IsGroupResEnough() && iterator->HasNext()) {
+        candidates += ConsumeGroupByIteratorUntil(
+            iterator,
+            data_getter,
+            group_map,
+            collector,
+            [&] { return group_map.IsGroupResEnough(); },
+            step);
+        for (size_t i = 0; i < full_at.size(); ++i) {
+            if (full_at[i] == 0 && group_map.IsGroupFull(result.unsettled[i])) {
+                full_at[i] = phase1_candidates + candidates;
+            }
+        }
+        const int64_t filled = missing - group_map.GetRemainingSize();
+        on_pace = filled * budget >= missing * candidates;
+    }
+    if (group_map.IsGroupResEnough() &&
+        phase1_candidates + candidates <= budget) {
+        // Settle the group that was filled last, and with it all others.
+        candidates += ConsumeGroupByIteratorUntil(
+            iterator,
+            data_getter,
+            group_map,
+            collector,
+            [] { return false; },
+            (kSettledCandidateRatio - 1) * (phase1_candidates + candidates));
+    }
+    group_map.SetKeptGroupSize(kept_group_size);
+
+    result.candidates = candidates;
+
+    if (group_map.IsGroupResEnough() && !iterator->HasNext()) {
+        result.unsettled.clear();
+        return result;
+    }
+    size_t unsettled = 0;
+    for (size_t i = 0; i < full_at.size(); ++i) {
+        if (full_at[i] == 0 || full_at[i] * kSettledCandidateRatio >
+                                   phase1_candidates + candidates) {
+            std::swap(result.unsettled[unsettled++], result.unsettled[i]);
+        }
+    }
+    result.unsettled.resize(unsettled);
+    return result;
+}
+
 template <typename T>
 bool
 TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
@@ -406,10 +542,6 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
             return;
         }
         const auto now = Clock::now();
-        int64_t remaining_rows = 0;
-        for (const auto& group : group_map.GetGroupOrder()) {
-            remaining_rows += group_map.GetRemainingGroupSize(group);
-        }
         // Unknown values are -1. No customer field values or vector payloads.
         knowhere::Json record = {
             {"stage", stage},
@@ -436,7 +568,7 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
             {"locked_groups", group_map.GetGroupCount()},
             {"unfinished_groups",
              group_map.GetGroupCount() - group_map.GetEnoughGroupCount()},
-            {"remaining_locked_rows", remaining_rows},
+            {"remaining_locked_rows", group_map.GetRemainingSize()},
             {"accepted_rows", collector.Size()},
             {"available_rows", available_rows},
             {"group_ordinal", group_ordinal},
@@ -531,7 +663,7 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
 
     auto continue_original = [&] {
         diagnostic("original_begin");
-        stats.original_remaining_candidates = ConsumeGroupByIteratorUntil(
+        stats.original_remaining_candidates += ConsumeGroupByIteratorUntil(
             iterator, data_getter, group_map, collector, [&] {
                 return group_map.IsGroupResEnough();
             });
@@ -541,27 +673,41 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
     };
 
     if (context->strategy == StrictGroupStrategy::PerGroup) {
+        const auto* base_filter =
+            context->search_result->GetVectorSearchBaseFilter();
+        const int64_t excluded_rows = base_filter ? base_filter->count() : 0;
+        const auto continuation = ContinueWhileOnPace(
+            iterator,
+            data_getter,
+            group_map,
+            collector,
+            stats.phase1_candidates,
+            context->search_result->total_data_cnt_ - excluded_rows);
+        stats.original_remaining_candidates = continuation.candidates;
+        diagnostic("continuation_end");
+        if (continuation.unsettled.empty()) {
+            stats.fallback_reason =
+                StrictGroupPhase2FallbackReason::Phase2NotNeeded;
+            finish();
+            return true;
+        }
+
         stats.decision = StrictGroupDecision::PerGroup;
         if (!context->search_result->CanSearchFilteredVectors()) {
             stats.fallback_reason =
                 StrictGroupPhase2FallbackReason::SearchUnavailable;
             return continue_original();
         }
-        std::vector<std::optional<T>> groups;
-        for (const auto& group : group_map.GetGroupOrder()) {
-            if (!group_map.IsGroupFull(group)) {
-                groups.emplace_back(group);
-            }
-        }
+        const auto& groups = continuation.unsettled;
         const auto start = std::chrono::steady_clock::now();
-        auto offsets = BuildGroupOffsets<T>(
-            context->op_ctx,
-            context->segment,
-            context->group_by_field_id,
-            context->search_result->total_data_cnt_,
-            groups,
-            context->search_result->GetVectorSearchBaseFilter(),
-            context->snapshot);
+        auto offsets =
+            BuildGroupOffsets<T>(context->op_ctx,
+                                 context->segment,
+                                 context->group_by_field_id,
+                                 context->search_result->total_data_cnt_,
+                                 groups,
+                                 base_filter,
+                                 context->snapshot);
         stats.membership_build_us =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - start)
@@ -616,8 +762,13 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
             }
             had_available_rows = true;
             auto search_start = std::chrono::steady_clock::now();
+            // The rows that the continuation accepted for this group need not
+            // be its closest ones, so look for a whole group again.
+            const auto requested = continuation.candidates > 0
+                                       ? context->search_info->group_size_
+                                       : remaining;
             auto batch = context->search_result->SearchFilteredVectors(
-                filter, remaining);
+                filter, requested);
             stats.search_us +=
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - search_start)
@@ -629,7 +780,7 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
             }
             auto& result = **batch;
             AssertInfo(result.seg_offsets_.size() == result.distances_.size() &&
-                           result.seg_offsets_.size() <= remaining,
+                           result.seg_offsets_.size() <= requested,
                        "invalid strict per-group Search result shape");
             stats.used = true;
             context->search_result->strict_group_phase2_used_ = true;
@@ -644,8 +795,8 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
                 AssertInfo(offset >= 0 && offset < filter->size() &&
                                !(*filter)[offset],
                            "filtered group Search returned an excluded row");
-                if (!collector.IsAcceptedOffset(offset) &&
-                    group_map.Push(groups[i])) {
+                if (!collector.IsAcceptedOffset(offset)) {
+                    group_map.Accept(groups[i]);
                     collector.Add(offset, result.distances_[j], groups[i]);
                 }
             }
@@ -726,8 +877,11 @@ TrySingleFieldStrictGroup(
             });
         }
         std::vector<GroupByValueType> single_groups;
-        collector.SortAndAppend(
-            info.metric_type_, single_groups, offsets, distances);
+        collector.SortAndAppend(info.metric_type_,
+                                info.KeptGroupSize(),
+                                single_groups,
+                                offsets,
+                                distances);
         for (auto& key : single_groups) {
             CompositeGroupKey composite;
             composite.Add(std::move(key));
