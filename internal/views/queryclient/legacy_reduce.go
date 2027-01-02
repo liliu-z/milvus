@@ -78,6 +78,9 @@ func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.Sear
 			if err != nil {
 				return nil, err
 			}
+			// The request only permits workers to reduce TopK. None ran, so Proxy
+			// must not repeat the whole Search for the missing hits.
+			empty.IsTopkReduce = false
 			inputs = []*internalpb.SearchResults{empty}
 		}
 		result, err := reduceLegacyShardSearch(ctx, req, inputs)

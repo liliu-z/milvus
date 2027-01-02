@@ -186,8 +186,10 @@ func TestResultFitsOneChunk(t *testing.T) {
 	require.True(t, query("pk > 0", "price", queryParams{limit: 10, orderByFields: []string{"price"}}, same))
 	require.False(t, query("pk > 0", "price", queryParams{limit: 10, orderByFields: []string{"rank"}}, same))
 	require.False(t, query("pk > 0", "price", queryParams{limit: 1, orderByFields: []string{"label"}}, same))
-	require.True(t, query("pk > 0", "price", queryParams{limit: 10, reduceType: reduce.IReduceInOrder}, same))
-	require.False(t, query("pk > 0", "price", queryParams{limit: 1, reduceType: reduce.IReduceInOrderForBest}, same))
+	for _, iterator := range []reduce.IReduceType{reduce.IReduceInOrder, reduce.IReduceInOrderForBest} {
+		require.False(t, query("pk > 0", "price", queryParams{limit: 1, reduceType: iterator}, same))
+		require.False(t, query("pk > 0", "count(*)", queryParams{limit: 1, reduceType: iterator}, same))
+	}
 	require.True(t, query("pk > 0", "count(*)", page(typeutil.Unlimited), func(task *QueryTask) { task.schema = mustNewSchemaInfo(varcharKey) }))
 	require.True(t, query("pk > 0", "max(price)", page(typeutil.Unlimited), same))
 	require.False(t, query("pk > 0", "max(label)", page(typeutil.Unlimited), same))
@@ -632,7 +634,7 @@ func TestSmallQueryMatchesStreaming(t *testing.T) {
 				}
 				batch, stream, output, routed := runPathModes(t, workers, run)
 				require.Zero(t, stream.code)
-				require.Equal(t, !wide && kind != "iterator_for_best", routed)
+				require.Equal(t, !wide && mode == reduce.IReduceNoOrder, routed)
 				requireSamePathOutput(t, stream, output)
 				requireSamePathOutput(t, stream, batch)
 
@@ -820,6 +822,22 @@ func TestDefaultPathMatchesStreaming(t *testing.T) {
 		require.Zero(t, runPathQuery(task).code)
 		require.Zero(t, workers.batch.Load(), "the page does not limit the rows of a worker")
 	})
+
+	for name, mode := range map[string]reduce.IReduceType{"in order": reduce.IReduceInOrder, "for best": reduce.IReduceInOrderForBest} {
+		t.Run("iterator rejects a key of two shards/"+name, func(t *testing.T) {
+			workers := &pathWorkers{nodes: 1, queries: map[string]*internalpb.RetrieveResults{
+				first: pathQueryResult([]int64{7}, 1), second: pathQueryResult([]int64{7}, 1),
+			}}
+			for _, result := range workers.queries {
+				result.HasMoreResult = true
+			}
+			_, stream, output, _ := runPathModes(t, workers, func(client queryclient.Client) pathOutput {
+				return runPathQuery(pathQueryTask(t, schema, client, "pk >= 0", queryParams{limit: 1, isIterator: true, reduceType: mode}, "pk", "price"))
+			})
+			require.Equal(t, merr.Code(merr.ErrDataIntegrity), output.code)
+			requireSamePathOutput(t, stream, output)
+		})
+	}
 
 	t.Run("quota counts Search group values", func(t *testing.T) {
 		savePathQuota(t, 8192)

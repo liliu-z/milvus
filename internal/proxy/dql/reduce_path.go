@@ -106,12 +106,13 @@ func (t *SearchTask) resultFitsOneChunk(chunkBytes int) bool {
 
 // resultFitsOneChunk leaves results without a limit on rows or on their width,
 // such as grouped rows, matched element lists and QueryScan computed columns,
-// on Streaming Reduce.
+// on Streaming Reduce. Iterators stay there too: Batch stops when a shard
+// drains, and may not have compared the last key with the other shards.
 func (t *QueryTask) resultFitsOneChunk(chunkBytes int) bool {
 	pk, err := t.schema.GetPkField()
 	query := t.plan.GetQuery()
 	if err != nil || query == nil || len(t.GetGroupByFieldIds()) > 0 || len(t.request.GetFunctionChains()) > 0 ||
-		query.GetPredicates().GetElementFilterExpr() != nil {
+		query.GetPredicates().GetElementFilterExpr() != nil || reduce.ShouldStopWhenDrained(reduce.ToReduceType(t.GetReduceType())) {
 		return false
 	}
 	// The plan also returns the sort keys and the calc_distance vector, which
@@ -129,8 +130,6 @@ func (t *QueryTask) resultFitsOneChunk(chunkBytes int) bool {
 		for _, aggregate := range t.GetAggregates() {
 			fieldIDs = append(fieldIDs, aggregate.GetFieldId())
 		}
-	case !reduce.ShouldUseInputLimit(reduce.ToReduceType(t.GetReduceType())):
-		return false // The iterator keeps all rows that its segments return.
 	case rows == typeutil.Unlimited && keys.GetColumnInfo().GetIsPrimaryKey():
 		rows = int64(len(keys.GetValues())) // Lookup by primary keys.
 	}

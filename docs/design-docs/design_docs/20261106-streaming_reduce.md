@@ -149,8 +149,9 @@ ordinary Search or a Query when one worker's complete result cannot exceed
 - Everything else keeps streaming: VARCHAR (also as primary key), ARRAY, JSON (with
   dynamic fields), GEOMETRY, TEXT, sparse vector and vector array columns, grouped
   Search and Query, other unlimited Query, element-level Query, QueryScan computed
-  columns, external collections, and Query iterators with `reduce_stop_for_best`,
-  whose workers can return more rows than the page.
+  columns and external collections.
+- Query iterators always stream. Their Batch reduction stops when a shard drains, so
+  it can miss a primary key in the page that another vchannel also returned.
 - Hybrid always streams. Batch sends, returns and requeries all its sub-searches in
   one message per worker, which the limits above do not cover.
 

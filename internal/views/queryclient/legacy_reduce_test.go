@@ -545,3 +545,25 @@ func TestLegacyRetryDiscardsLateResultsAndRetainsEmptyShardSnapshot(t *testing.T
 		require.EqualValues(t, 90, result.Plans[0].Mvcc.GetTransformingTimetick())
 	})
 }
+
+// A shard without workers reduced nothing, whatever the request permits.
+func TestLegacySearchWithoutWorkersIsNotTopKReduced(t *testing.T) {
+	plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}}
+	for name, req := range map[string]*internalpb.SearchRequest{
+		"Search": {Nq: 1, Topk: 10, IsTopkReduce: true},
+		"Hybrid": {IsAdvanced: true, IsTopkReduce: true, SubReqs: []*internalpb.SubSearchRequest{{Nq: 1, Topk: 10}, {Nq: 1, Topk: 10}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			collector := newLegacySearchCollector()
+			results, err := collector.Reduce(t.Context(), req, []ShardPlan{plan})
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.False(t, results[0].GetIsTopkReduce())
+
+			require.NoError(t, collector.Add(plan.ShardID, &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), IsTopkReduce: true}}))
+			results, err = collector.Reduce(t.Context(), req, []ShardPlan{plan})
+			require.NoError(t, err)
+			require.True(t, results[0].GetIsTopkReduce(), "a worker reports its own reduction")
+		})
+	}
+}
