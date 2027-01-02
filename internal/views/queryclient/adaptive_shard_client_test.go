@@ -1598,25 +1598,6 @@ func TestMirrorAndHedgeCompeteForOneExtraAttempt(t *testing.T) {
 	}
 }
 
-func TestRepeatedRequestNeitherHedgesNorMirrors(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-			return mirroredTestPlan(shard, req), nil
-		}}
-		var calls atomic.Int32
-		service := &adaptiveTestService{search: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-			calls.Add(1)
-			time.Sleep(time.Second)
-			return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
-		}}
-		_, err := adaptiveTestClient(planner, service).Search(t.Context(), &ShardSearchRequest{
-			VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector(), retryErrors: []error{errRetryableRequest},
-		})
-		require.NoError(t, err)
-		require.EqualValues(t, 1, calls.Load())
-	})
-}
-
 func TestSearchWorkersSharePayloadUnlessMirrored(t *testing.T) {
 	plan := &viewpb.QueryPlan{Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}}
 	for _, mirrored := range []bool{false, true} {

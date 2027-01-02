@@ -83,26 +83,6 @@ func ToMilvusError(err error) (result error) {
 	return merr.WrapErrServiceInternalErr(err, "query execution failed")
 }
 
-// errRetryableRequest marks a worker failure after which the whole request may
-// be repeated. Failures to plan or to filter are not marked: like the setup of a
-// stream, they end the request, and the caller may need a newer schema.
-var errRetryableRequest = errors.New("retryable request")
-
-// toBatchError converts a failed Batch fan-out and keeps its mark. A stream needs
-// none, because Recv returns worker failures unconverted.
-func toBatchError(err error) error {
-	if errors.Is(err, errRetryableRequest) {
-		return merr.Mark(ToMilvusError(err), errRetryableRequest)
-	}
-	return ToMilvusError(err)
-}
-
-// RetryableRequestError reports whether the caller may repeat a whole Search or
-// Query whose shards exhausted their own retries.
-func RetryableRequestError(err error) bool {
-	return errors.Is(err, errRetryableRequest) || retryableQueryError(err)
-}
-
 func restoreBusinessError(business *commonpb.Status) error {
 	err := merr.Error(business)
 	switch business.GetCode() {

@@ -163,15 +163,16 @@ always tell: releases before 2.6.6 lowered `max_length` without a new version, a
 collection restored from a snapshot or a backup starts at version 0 with the
 source rows. Groups stream because Batch leaves group values out of the quota.
 
-Batch Query rejects a primary key that two vchannels return beyond `LIMIT`, which
-Streaming Reduce does not read.
+These requests run exactly as with `proxy.reduceStream.enabled=false`: a failed
+shard gets 3 attempts, or one per replica if there are more, while Streaming Reduce
+can also repeat the whole request up to 3 times after a worker failure. The smaller
+budget is deliberate, because it needs no second retry mechanism on the Batch path.
 
-When a shard exhausts its retries on a worker failure, Proxy repeats these Batch
-requests as a whole, with the same budget as Streaming Reduce and without another
-hedge. Exhausted retries of planning or filtering end the request, as they do while
-a stream opens, so that Proxy can refresh the schema. Requests that cannot stream,
-or do not because `proxy.reduceStream.enabled` is off, still fail after the shard
-retries.
+Two results differ from Streaming Reduce. Batch Query rejects a primary key that two
+vchannels return beyond `LIMIT`, which Streaming Reduce does not read. An empty page
+of Batch Search has a typed empty ID list or, if no worker returned result data, no
+ID list and the status reason `search result is empty`; Streaming Reduce returns an
+untyped ID list.
 
 ### Limits and Verification
 

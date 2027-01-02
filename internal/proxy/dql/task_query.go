@@ -11,6 +11,8 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -33,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -1112,19 +1115,18 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	// Refresh applies to new requests, not retries. Retained-plan requery stays on Batch.
 	// Percentile also needs Batch in the first round to retain its per-shard summaries and plans.
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
-	streamable := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.RequiresSelection(t.Aggregates) &&
-		paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
-	enableReduceStream := streamable && !t.resultFitsOneChunk(reduceStreamChunkBytes)
+	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.RequiresSelection(t.Aggregates) &&
+		paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool() && !t.resultFitsOneChunk(reduceStreamChunkBytes)
 	t.preAllocFactor = paramtable.Get().ProxyCfg.ReduceStreamPreAllocFactor.GetAsFloat()
 	request := &queryclient.LegacyQueryRequest{
 		Req: t.RetrieveRequest, Plans: t.queryViewPlans, Schema: t.schema.CollectionSchema,
 		BarrierMVCC: t.MvccTimestamp, AllowStreaming: enableReduceStream,
 		ReduceStreamChunkBytes: reduceStreamChunkBytes,
 	}
-	// A request that outlasts the retries within its shards is repeated as a
-	// whole, on either path. Streaming may also fail after a shard emits a Chunk.
+	// Batch retries within each shard before returning. Streaming may fail after
+	// a shard emits a Chunk, so Proxy bounds whole-request retries here.
 	maxAttempts := 1
-	if streamable {
+	if enableReduceStream {
 		maxAttempts = max(1, legacy.MaxRetries())
 	}
 
@@ -1132,11 +1134,10 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		result, err := legacy.Query(ctx, request)
 		if err != nil {
-			if streamable && ctx.Err() != nil {
+			if enableReduceStream && ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if streamable && queryclient.RetryableRequestError(err) {
-				request.RetryErrors = append(request.RetryErrors, err)
+			if enableReduceStream && viewerror.AsViewError(err).IsRetryable() {
 				lastErr = err
 				continue
 			}
@@ -1154,7 +1155,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 			}
 		} else {
 			streamResults, recvErr := t.receiveQueryResults(result.Stream)
-			retryable := queryclient.RetryableRequestError(recvErr)
+			retryable := recvErr != nil && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
 			closeErr := result.Stream.Close()
 			if recvErr != nil {
 				if closeErr != nil {

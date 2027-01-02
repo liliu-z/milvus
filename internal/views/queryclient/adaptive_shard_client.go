@@ -110,9 +110,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 	var overloadErr error
 	// Mirror and hedge compete for one concurrent slot. Only a sent hedge
 	// also consumes the sequential overload failover.
-	// A repeated request gets neither, as on Streaming Reduce.
 	var extraUsed atomic.Bool
-	extraUsed.Store(retryRound)
 	tryClaimExtra := func() bool { return extraUsed.CompareAndSwap(false, true) }
 	retryOverload := false
 	for attempts := 0; ; {

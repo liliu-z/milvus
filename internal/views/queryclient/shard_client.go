@@ -1086,9 +1086,6 @@ func (s *shardViewQueryClient) executeBranch(ctx context.Context, source *types.
 		if firstErr != nil {
 			err = firstErr
 		}
-		if retryableQueryError(err) {
-			err = merr.Mark(err, errRetryableRequest)
-		}
 	}
 
 	return branchResult{responses: attempt.responses, err: err, plan: retainShardPlan(response, shardID, workNodes, source)}
