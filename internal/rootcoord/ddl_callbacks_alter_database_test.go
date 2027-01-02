@@ -19,6 +19,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -27,6 +28,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	mockrootcoord "github.com/milvus-io/milvus/internal/rootcoord/mocks"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
@@ -165,7 +169,7 @@ func TestDDLCallbacksAlterDatabaseV1AckCallback_ApplyLoadConfigError(t *testing.
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().AlterDatabase(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	mockReplicaConfigUpdate(t, merr.WrapErrServiceUnavailableMsg("store unavailable"))
+	mockReplicaConfigUpdate(t, nil, merr.WrapErrServiceUnavailableMsg("store unavailable"))
 
 	c := newTestCore(
 		withMeta(meta),
@@ -207,7 +211,7 @@ func TestDDLCallbacksAlterDatabaseV1AckCallback_UpdateLoadConfigNonRGNotFoundErr
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().AlterDatabase(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	mockReplicaConfigUpdate(t, merr.WrapErrServiceInternalMsg("apply failed"))
+	mockReplicaConfigUpdate(t, nil, merr.WrapErrServiceInternalMsg("apply failed"))
 
 	c := newTestCore(
 		withMeta(meta),
@@ -250,7 +254,7 @@ func TestDDLCallbacksAlterDatabaseV1AckCallback_StopRetryOnResourceGroupNotFound
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().AlterDatabase(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
-	mockReplicaConfigUpdate(t, merr.WrapErrResourceGroupNotFound("rg_not_exist"))
+	mockReplicaConfigUpdate(t, merr.WrapErrResourceGroupNotFound("rg_not_exist"), nil)
 
 	c := newTestCore(
 		withMeta(meta),
@@ -350,9 +354,13 @@ func TestCore_getAlterLoadConfigOfAlterDatabase(t *testing.T) {
 	})
 
 	t.Run("build alter load config", func(t *testing.T) {
+		store, err := loadmgr.RecoverLoadConfigStore(ctx, loadmgrtest.Dependencies(t))
+		require.NoError(t, err)
+		resources := mockey.Mock(qvresource.Resource).Return(&qvresource.Resources{LoadManager: loadmgr.NewCollectionLoadManager(store, nil, nil)}).Build()
+		defer resources.UnPatch()
 		core := newTestCore(withMeta(&mockMetaTable{
 			ListCollectionsFunc: func(ctx context.Context, ts Timestamp) ([]*model.Collection, error) {
-				return []*model.Collection{{CollectionID: 10}}, nil
+				return []*model.Collection{{CollectionID: 10}, {CollectionID: 11}}, nil
 			},
 		}))
 
@@ -368,9 +376,17 @@ func TestCore_getAlterLoadConfigOfAlterDatabase(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.NotNil(t, cfg)
-		require.Equal(t, []int64{10}, cfg.CollectionIds)
+		require.Equal(t, []int64{10, 11}, cfg.CollectionIds)
 		require.Equal(t, int32(2), cfg.ReplicaNumber)
 		require.Equal(t, []string{"rg1"}, cfg.ResourceGroups)
+
+		// The last collection is checked too.
+		require.NoError(t, store.Put(ctx, &loadmgr.LoadConfig{
+			CollectionID: 11, PartitionIDs: []int64{1}, Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 1, ResourceGroup: "rg1"}},
+		}))
+		_, err = core.getAlterLoadConfigOfAlterDatabase(ctx, "db", nil,
+			[]*commonpb.KeyValuePair{{Key: common.DatabaseResourceGroups, Value: "rg1,rg2"}})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	})
 }
 

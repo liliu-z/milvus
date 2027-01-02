@@ -220,6 +220,12 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 
 	// fill the put load config if rg or replica number is changed.
 	udpates.AlterLoadConfig = c.getAlterLoadConfigOfAlterCollection(coll.Properties, udpates.Properties)
+	if cfg := udpates.AlterLoadConfig; cfg != nil {
+		if err := qvresource.Resource().LoadManager.CheckReplicaShape(coll.CollectionID, cfg.ReplicaNumber, cfg.ResourceGroups); err != nil {
+			return merr.Wrapf(err, "loaded collection %s cannot take the new placement, change %s and %s together",
+				coll.Name, common.CollectionReplicaNumber, common.CollectionResourceGroups)
+		}
+	}
 
 	msg := message.NewAlterCollectionMessageBuilderV2().
 		WithHeader(header).
@@ -580,15 +586,9 @@ func (c *DDLCallback) alterCollectionV2AckCallback(ctx context.Context, result m
 	}
 	if !failed {
 		body := result.Message.MustBody()
-		if body.Updates.AlterLoadConfig != nil {
-			err := qvresource.Resource().LoadManager.UpdateReplicaConfig(ctx, header.CollectionId,
-				body.Updates.AlterLoadConfig.ReplicaNumber, body.Updates.AlterLoadConfig.ResourceGroups)
-			if err != nil {
-				if !errors.Is(err, merr.ErrResourceGroupNotFound) {
-					return merr.Wrap(err, "failed to update load config")
-				}
-				// Properties are already persisted; still invalidate Proxy caches.
-				mlog.Warn(ctx, "failed to update load config due to missing resource group, stop retrying", mlog.Err(err))
+		if cfg := body.Updates.AlterLoadConfig; cfg != nil {
+			if err := applyReplicaConfig(ctx, header.CollectionId, cfg.ReplicaNumber, cfg.ResourceGroups); err != nil {
+				return err
 			}
 		}
 		if err := c.cascadeDropFieldIndexesInline(ctx, result); err != nil {

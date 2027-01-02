@@ -493,7 +493,15 @@ and preserve partition, field and user-placement intent. An unloaded collection
 stays unloaded. The enclosing exclusive collection/database guard supplies
 serialization; recursively calling the `UpdateLoadConfig` RPC would reacquire
 a conflicting guard and deadlock. Replaying an already applied placement is a
-no-op. A missing resource group does not prevent metadata-cache invalidation.
+no-op. Before the broadcast, RootCoord asks the manager whether the requested
+replica count and the number of resource groups fit each loaded collection, and
+refuses the request if one does not. This check does not require the groups to
+exist, because ALTER COLLECTION can carry a saved reference to a dropped group.
+The callback checks the placement again and verifies that the groups exist when
+a placement change is needed. This also covers groups dropped before the DDL
+lock was acquired and older or replicated messages that bypassed the check. A
+collection that cannot take the placement keeps its current one, and the other
+collections and the metadata-cache invalidation still proceed.
 
 The cluster load-configuration watcher uses the same configuration construction
 and `ApplyLoadConfig` path without broadcasting an `AlterLoadConfig` message.

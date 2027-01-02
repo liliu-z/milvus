@@ -318,7 +318,7 @@ func TestDDLCallbacksAlterCollectionV2AckCallback_ApplyLoadConfigError(t *testin
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().AlterCollection(mock.Anything, mock.Anything).Return(nil)
 
-	mockReplicaConfigUpdate(t, merr.WrapErrServiceUnavailableMsg("store unavailable"))
+	mockReplicaConfigUpdate(t, nil, merr.WrapErrServiceUnavailableMsg("store unavailable"))
 
 	c := newTestCore(
 		withMeta(meta),
@@ -357,7 +357,7 @@ func TestDDLCallbacksAlterCollectionV2AckCallback_UpdateLoadConfigNonRGNotFoundE
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().AlterCollection(mock.Anything, mock.Anything).Return(nil)
 
-	mockReplicaConfigUpdate(t, merr.WrapErrServiceInternalMsg("apply failed"))
+	mockReplicaConfigUpdate(t, nil, merr.WrapErrServiceInternalMsg("apply failed"))
 
 	c := newTestCore(
 		withMeta(meta),
@@ -397,7 +397,7 @@ func TestDDLCallbacksAlterCollectionV2AckCallback_StopRetryOnResourceGroupNotFou
 	meta := mockrootcoord.NewIMetaTable(t)
 	meta.EXPECT().AlterCollection(mock.Anything, mock.Anything).Return(nil)
 
-	mockReplicaConfigUpdate(t, merr.WrapErrResourceGroupNotFound("rg_not_exist"))
+	mockReplicaConfigUpdate(t, merr.WrapErrResourceGroupNotFound("rg_not_exist"), nil)
 
 	c := newTestCore(
 		withMeta(meta),

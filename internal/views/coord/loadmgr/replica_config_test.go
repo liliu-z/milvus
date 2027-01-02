@@ -23,13 +23,14 @@ func (*testReplicaConfigResources) ContainResourceGroup(context.Context, string)
 
 func TestUpdateReplicaConfig(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		replicas   int32
-		groups     []string
-		wantGroups []string
-		wantIDs    []int64
-		wantErr    error
-		unloaded   bool
+		name         string
+		replicas     int32
+		groups       []string
+		wantGroups   []string
+		wantIDs      []int64
+		wantErr      error
+		wantShapeErr error
+		unloaded     bool
 	}{
 		{name: "unchanged", replicas: 0, wantGroups: []string{"a", "a"}, wantIDs: []int64{10, 11}},
 		{name: "grow retaining groups", replicas: 3, wantGroups: []string{"a", "a", "a"}, wantIDs: []int64{10, 11, 12}},
@@ -37,8 +38,9 @@ func TestUpdateReplicaConfig(t *testing.T) {
 		{name: "move allocates new IDs", replicas: 2, groups: []string{"b"}, wantGroups: []string{"b", "b"}, wantIDs: []int64{12, 13}},
 		{name: "change only groups", groups: []string{"a", "b"}, wantGroups: []string{"a", "b"}, wantIDs: []int64{10, 12}},
 		{name: "unloaded", replicas: 3, groups: []string{"a"}, unloaded: true},
-		{name: "invalid count", replicas: -1, wantErr: merr.ErrParameterInvalid},
-		{name: "invalid groups", replicas: 3, groups: []string{"a", "b"}, wantErr: merr.ErrParameterInvalid},
+		{name: "invalid count", replicas: -1, wantErr: merr.ErrParameterInvalid, wantShapeErr: merr.ErrParameterInvalid},
+		{name: "invalid groups", replicas: 3, groups: []string{"a", "b"}, wantErr: merr.ErrParameterInvalid, wantShapeErr: merr.ErrParameterInvalid},
+		{name: "groups do not fit current count", groups: []string{"a", "b", "c"}, wantErr: merr.ErrParameterInvalid, wantShapeErr: merr.ErrParameterInvalid},
 		{name: "missing group", replicas: 2, groups: []string{"missing"}, wantErr: merr.ErrResourceGroupNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -55,6 +57,17 @@ func TestUpdateReplicaConfig(t *testing.T) {
 				require.NoError(t, store.Put(t.Context(), original))
 			}
 			manager := NewCollectionLoadManager(store, nil, &testReplicaConfigResources{})
+			before := store.GetConfigVersion(1)
+			allocateVersion := store.allocateVersion
+			store.allocateVersion = func(context.Context) (uint64, error) {
+				t.Fatal("checks allocate no load version")
+				return 0, nil
+			}
+			require.ErrorIs(t, manager.CheckReplicaShape(1, tc.replicas, tc.groups), tc.wantShapeErr)
+			require.ErrorIs(t, manager.CheckReplicaConfig(t.Context(), 1, tc.replicas, tc.groups), tc.wantErr)
+			require.Equal(t, before, store.GetConfigVersion(1), "checks publish nothing")
+			require.EqualValues(t, 11, id, "checks allocate no replica ID")
+			store.allocateVersion = allocateVersion
 			err := manager.UpdateReplicaConfig(t.Context(), 1, tc.replicas, tc.groups)
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)

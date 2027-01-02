@@ -19,7 +19,6 @@ package rootcoord
 import (
 	"context"
 
-	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -70,10 +69,6 @@ func (c *Core) broadcastAlterDatabase(ctx context.Context, req *rootcoordpb.Alte
 	if err != nil {
 		return merr.Wrap(err, "failed to get database by name")
 	}
-	alterLoadConfig, err := c.getAlterLoadConfigOfAlterDatabase(ctx, req.GetDbName(), oldDB.Properties, req.GetProperties())
-	if err != nil {
-		return merr.Wrap(err, "failed to get alter load config of alter database")
-	}
 
 	// We only allow to alter or delete properties, not both.
 	var newProperties []*commonpb.KeyValuePair
@@ -89,6 +84,11 @@ func (c *Core) broadcastAlterDatabase(ctx context.Context, req *rootcoordpb.Alte
 			// no changes were detected in the properties
 			return errIgnoredAlterDatabase
 		}
+	}
+
+	alterLoadConfig, err := c.getAlterLoadConfigOfAlterDatabase(ctx, req.GetDbName(), oldDB.Properties, req.GetProperties())
+	if err != nil {
+		return merr.Wrap(err, "failed to get alter load config of alter database")
 	}
 
 	msg := message.NewAlterDatabaseMessageBuilderV2().
@@ -107,6 +107,7 @@ func (c *Core) broadcastAlterDatabase(ctx context.Context, req *rootcoordpb.Alte
 }
 
 // getAlterLoadConfigOfAlterDatabase gets the alter load config of alter database.
+// It fails if a loaded collection of the database cannot take the new placement.
 func (c *Core) getAlterLoadConfigOfAlterDatabase(ctx context.Context, dbName string, oldProps []*commonpb.KeyValuePair, newProps []*commonpb.KeyValuePair) (*message.AlterLoadConfigOfAlterDatabase, error) {
 	oldReplicaNumber, _ := common.DatabaseLevelReplicaNumber(oldProps)
 	oldResourceGroups, _ := common.DatabaseLevelResourceGroups(oldProps)
@@ -126,6 +127,12 @@ func (c *Core) getAlterLoadConfigOfAlterDatabase(ctx context.Context, dbName str
 	if len(colls) == 0 {
 		return nil, nil
 	}
+	for _, coll := range colls {
+		if err := qvresource.Resource().LoadManager.CheckReplicaShape(coll.CollectionID, int32(newReplicaNumber), newResourceGroups); err != nil {
+			return nil, merr.Wrapf(err, "loaded collection %s cannot take the new placement, change %s and %s together",
+				coll.Name, common.DatabaseReplicaNumber, common.DatabaseResourceGroups)
+		}
+	}
 	return &message.AlterLoadConfigOfAlterDatabase{
 		CollectionIds:  lo.Map(colls, func(coll *model.Collection, _ int) int64 { return coll.CollectionID }),
 		ReplicaNumber:  int32(newReplicaNumber),
@@ -143,14 +150,8 @@ func (c *DDLCallback) alterDatabaseV1AckCallback(ctx context.Context, result mes
 	}
 	if body.AlterLoadConfig != nil {
 		for _, collectionID := range body.AlterLoadConfig.CollectionIds {
-			err := qvresource.Resource().LoadManager.UpdateReplicaConfig(ctx, collectionID,
-				body.AlterLoadConfig.ReplicaNumber, body.AlterLoadConfig.ResourceGroups)
-			if err != nil {
-				if errors.Is(err, merr.ErrResourceGroupNotFound) {
-					mlog.Warn(ctx, "failed to update load config due to missing resource group, stop retrying", mlog.Err(err))
-					continue
-				}
-				return merr.Wrap(err, "failed to update load config")
+			if err := applyReplicaConfig(ctx, collectionID, body.AlterLoadConfig.ReplicaNumber, body.AlterLoadConfig.ResourceGroups); err != nil {
+				return err
 			}
 		}
 	}
@@ -159,6 +160,22 @@ func (c *DDLCallback) alterDatabaseV1AckCallback(ctx context.Context, result mes
 			ce.OptLPCMDBName(header.DbName),
 			ce.OptLPCMMsgType(commonpb.MsgType_AlterDatabase),
 		))
+}
+
+// applyReplicaConfig applies a committed placement change to one collection.
+// The message can no longer be refused, so a collection that cannot take the
+// placement keeps its current one. Every other error is returned for a retry.
+func applyReplicaConfig(ctx context.Context, collectionID int64, replicas int32, groups []string) error {
+	manager := qvresource.Resource().LoadManager
+	if err := manager.CheckReplicaConfig(ctx, collectionID, replicas, groups); err != nil {
+		mlog.Warn(ctx, "collection cannot take the altered replica placement, keep the current one",
+			mlog.FieldCollectionID(collectionID),
+			mlog.Int32("replicaNumber", replicas),
+			mlog.Strings("resourceGroups", groups),
+			mlog.Err(err))
+		return nil
+	}
+	return merr.Wrap(manager.UpdateReplicaConfig(ctx, collectionID, replicas, groups), "failed to update load config")
 }
 
 func MergeProperties(oldProps, updatedProps []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {

@@ -283,8 +283,23 @@ func (s *LoadTestSuite) TestLoadWithPredefineDatabaseLevelConfig() {
 	s.True(merr.Ok(resp2.Status))
 	s.Len(resp2.GetReplicas(), 3)
 
+	// two resource groups do not fit the three loaded replicas: the request is
+	// refused and does not block the DDL after it.
+	alterCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	refused, err := s.Cluster.MilvusClient.AlterDatabase(alterCtx, &milvuspb.AlterDatabaseRequest{
+		DbName: newDbName,
+		Properties: []*commonpb.KeyValuePair{
+			{
+				Key:   common.DatabaseResourceGroups,
+				Value: strings.Join(rgs[:2], ","),
+			},
+		},
+	})
+	s.Require().ErrorIs(merr.CheckRPCCall(refused, err), merr.ErrParameterInvalid)
+
 	// modify config, increase replica number
-	resp3, err := s.Cluster.MilvusClient.AlterDatabase(ctx, &milvuspb.AlterDatabaseRequest{
+	resp3, err := s.Cluster.MilvusClient.AlterDatabase(alterCtx, &milvuspb.AlterDatabaseRequest{
 		DbName: newDbName,
 		Properties: []*commonpb.KeyValuePair{
 			{
@@ -297,8 +312,7 @@ func (s *LoadTestSuite) TestLoadWithPredefineDatabaseLevelConfig() {
 			},
 		},
 	})
-	s.NoError(err)
-	s.True(merr.Ok(resp3))
+	s.Require().NoError(merr.CheckRPCCall(resp3, err))
 	s.Eventually(func() bool {
 		resp2, err := s.Cluster.MilvusClient.GetReplicas(ctx, &milvuspb.GetReplicasRequest{
 			DbName:         newDbName,

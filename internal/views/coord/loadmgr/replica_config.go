@@ -25,17 +25,43 @@ type ReplicaConfigResources interface {
 // A watcher must reread its cluster settings under the guard before calling.
 func (m *CollectionLoadManager) UpdateReplicaConfig(ctx context.Context, collectionID int64, replicas int32, groups []string) error {
 	current := m.store.GetConfig(collectionID)
-	if current == nil {
-		return nil
-	}
-	next, err := m.prepareReplicaConfig(ctx, current, replicas, groups)
-	if err != nil || next == nil {
+	expected, err := m.resolveReplicaConfig(ctx, current, replicas, groups)
+	if err != nil || expected == nil {
 		return err
 	}
-	return m.apply(ctx, next)
+	sorted := current.SortedReplicas()
+	updated, err := ReconcileReplicas(sorted, expected, sorted[0].Priority, func() (int64, error) {
+		return m.replicas.AllocateReplicaID(ctx)
+	})
+	if err != nil {
+		return err
+	}
+	next := *current
+	next.Replicas = updated
+	return m.apply(ctx, &next)
 }
 
-func (m *CollectionLoadManager) prepareReplicaConfig(ctx context.Context, current *LoadConfig, replicas int32, groups []string) (*LoadConfig, error) {
+// CheckReplicaShape refuses a replica number and resource groups that cannot be
+// combined on the collection as it is loaded now. It changes nothing and does
+// not check that the groups exist.
+func (m *CollectionLoadManager) CheckReplicaShape(collectionID int64, replicas int32, groups []string) error {
+	_, err := resolveReplicaShape(m.store.GetConfig(collectionID), replicas, groups)
+	return err
+}
+
+// CheckReplicaConfig refuses a bad shape or a missing resource group, as
+// UpdateReplicaConfig does, and changes nothing.
+func (m *CollectionLoadManager) CheckReplicaConfig(ctx context.Context, collectionID int64, replicas int32, groups []string) error {
+	_, err := m.resolveReplicaConfig(ctx, m.store.GetConfig(collectionID), replicas, groups)
+	return err
+}
+
+// resolveReplicaShape returns the replica number each resource group should
+// get, or nil when the collection is not loaded or already has that placement.
+func resolveReplicaShape(current *LoadConfig, replicas int32, groups []string) (map[string]int, error) {
+	if current == nil {
+		return nil, nil
+	}
 	if replicas == 0 {
 		replicas = int32(len(current.Replicas))
 	}
@@ -59,21 +85,20 @@ func (m *CollectionLoadManager) prepareReplicaConfig(ctx context.Context, curren
 	if maps.Equal(actual, expected) {
 		return nil, nil
 	}
+	return expected, nil
+}
+
+func (m *CollectionLoadManager) resolveReplicaConfig(ctx context.Context, current *LoadConfig, replicas int32, groups []string) (map[string]int, error) {
+	expected, err := resolveReplicaShape(current, replicas, groups)
+	if err != nil {
+		return nil, err
+	}
 	for group := range expected {
 		if !m.replicas.ContainResourceGroup(ctx, group) {
 			return nil, merr.WrapErrResourceGroupNotFound(group)
 		}
 	}
-	sorted := current.SortedReplicas()
-	updated, err := ReconcileReplicas(sorted, expected, sorted[0].Priority, func() (int64, error) {
-		return m.replicas.AllocateReplicaID(ctx)
-	})
-	if err != nil {
-		return nil, err
-	}
-	next := *current
-	next.Replicas = updated
-	return &next, nil
+	return expected, nil
 }
 
 // SortedReplicas returns the immutable assignments in stable ID order.
