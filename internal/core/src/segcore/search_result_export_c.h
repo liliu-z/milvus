@@ -46,6 +46,32 @@ ExportSearchResultAsArrowRecordBatchWithInputPlan(
     int64_t* out_num_chunks,
     void* cancellation_source);
 
+// Sizes of the $id, $score and $seg_offset columns of a prepared SearchResult.
+typedef struct CSearchResultLayout {
+    int64_t num_rows;
+    int64_t num_chunks;     // one chunk per NQ
+    int64_t id_data_bytes;  // total length of string keys, -1 for int64 keys
+} CSearchResultLayout;
+
+// Describe a result whose export has only the three columns above. Results with
+// group-by or element columns report num_chunks == 0. They need the Arrow export.
+CStatus
+GetSearchResultLayout(CSearchResult c_search_result,
+                      CSearchPlan c_plan,
+                      CSearchResultLayout* out_layout);
+
+// Copy those columns into caller-owned buffers sized by GetSearchResultLayout.
+// Row order and values match the Arrow export without an input plan, without
+// its per-call schema and array construction. id_data receives int64 keys, or
+// the bytes of string keys delimited by num_rows + 1 id_offsets.
+CStatus
+CopySearchResultColumns(CSearchResult c_search_result,
+                        void* id_data,
+                        int32_t* id_offsets,
+                        float* scores,
+                        int64_t* seg_offsets,
+                        int64_t* chunk_sizes);
+
 // Fill output fields for multiple segments in a single call, producing
 // results in the specified output order.
 //

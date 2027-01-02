@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -131,7 +132,7 @@ func TestExportSearchResultsAsArrowReleasesCompletedDataFramesOnMultiSegmentErro
 			defer mocker.UnPatch()
 
 			task := &Search{ctx: context.Background()}
-			_, err = task.exportSearchResultsAsArrow(results, nil, test.inputPlan)
+			_, err = task.exportSearchResultsAsArrow(results, nil, &preparedL0Rerank{inputPlan: test.inputPlan})
 			require.ErrorIs(t, err, injectedErr)
 		})
 	}
@@ -170,7 +171,7 @@ func runGoReducePipeline(t *testing.T, ts *executiontest.Segments) (*mergeResult
 
 	segDFs := make([]*chain.DataFrame, 0, len(ts.SearchResults))
 	for _, res := range ts.SearchResults {
-		record, chunkSizes, err := segcore.ExportSearchResultAsArrowRecordBatchWithInputPlan(context.Background(), res, plan, nil)
+		record, chunkSizes, err := segcore.ExportSearchResultSystemColumns(context.Background(), res, plan)
 		require.NoError(t, err)
 		defer record.Release()
 
@@ -885,6 +886,123 @@ func TestFillOutputFieldsOrdered_NoCMemoryLeak(t *testing.T) {
 	}
 	retained := call()
 	assertNoCHeapLeak(t, retained, func() { call() })
+}
+
+// L0 functions pass the exported arrays back to C, so a search with an L0 chain
+// must not export them into Go memory, even if the chain reads no field.
+func TestSearchWithL0ChainDoesNotExportToGoMemory(t *testing.T) {
+	paramtable.Init()
+	schema := mock_segcore.GenTestCollectionSchema("test-l0-export", schemapb.DataType_Int64, true)
+	xgboost := executiontest.MapOpWithParams(chaintypes.ScoreFieldName, chainexpr.XGBoostFuncName,
+		map[string]*schemapb.FunctionParamValue{"model_resource": executiontest.StringParam("model.ubj")},
+		executiontest.ColumnArg(chaintypes.ScoreFieldName))
+	goMemory, cMemory := errors.New("exported to Go memory"), errors.New("exported to C memory")
+	goExport := mockey.Mock(segcore.ExportSearchResultSystemColumns).Return(nil, nil, goMemory).Build()
+	defer goExport.UnPatch()
+	cExport := mockey.Mock(segcore.ExportSearchResultAsArrowRecordBatchWithInputPlan).Return(nil, nil, cMemory).Build()
+	defer cExport.UnPatch()
+
+	for _, test := range []struct {
+		name string
+		plan *planpb.PlanNode
+		want error
+	}{
+		{"no chain", &planpb.PlanNode{}, goMemory},
+		{"legacy boost", &planpb.PlanNode{Scorers: []*planpb.ScoreFunction{{Weight: 2}}}, cMemory},
+		{"L0 xgboost on score", &planpb.PlanNode{QuerynodeFunctionChains: []*schemapb.FunctionChain{executiontest.L0FunctionChain(xgboost)}}, cMemory},
+		// L1 runs on the arrays that the reduce builds.
+		{"L1 xgboost on score", &planpb.PlanNode{QuerynodeFunctionChains: []*schemapb.FunctionChain{executiontest.L1FunctionChain(xgboost)}}, goMemory},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			chains, err := prepareQueryNodeFunctionChainsFromPlan(test.plan, schema)
+			require.NoError(t, err)
+			part := &ViewSearchPart{PreparedViewSearch: &PreparedViewSearch{search: &Search{}, request: &segcore.SearchRequest{}, chains: chains}}
+			require.ErrorIs(t, part.export(t.Context()), test.want)
+		})
+	}
+}
+
+// Searches without an L0 chain copy the system columns instead of exporting them
+// through the C Data Interface. The two exports of one search must agree.
+func TestExportSystemColumnsMatchesArrowExport(t *testing.T) {
+	const rows, nq, topK = 40, 3, 25
+	for _, pkType := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+		t.Run(pkType.String(), func(t *testing.T) {
+			var pkField *schemapb.FieldSchema
+			for _, field := range mock_segcore.GenTestCollectionSchema("", pkType, true).GetFields() {
+				if field.GetIsPrimaryKey() {
+					pkField = field
+				}
+			}
+			ts := executiontest.NewSegments(t, 1, rows, executiontest.Options{
+				NQ: nq, TopK: topK, PKType: pkType,
+				MutateInsertData: func(_ int, data *storage.InsertData) {
+					for _, field := range data.Data {
+						// Every row ties, so both exports have to order by key.
+						if vectors, ok := field.(*storage.FloatVectorFieldData); ok {
+							for row := 1; row < rows; row++ {
+								copy(vectors.Data[row*vectors.Dim:(row+1)*vectors.Dim], vectors.Data[:vectors.Dim])
+							}
+						}
+					}
+					for row := range rows {
+						switch keys := data.Data[pkField.GetFieldID()].(type) {
+						case *storage.Int64FieldData:
+							keys.Data[row] = int64(rows - row)
+						case *storage.StringFieldData:
+							keys.Data[row] = strconv.Itoa(rows - row)
+						}
+					}
+				},
+			})
+			defer ts.Cleanup()
+			plan := ts.SearchReq.Plan()
+
+			// Export sorts ties in place, so each export gets its own result.
+			export := func(call func(*segcore.SearchResult) (arrow.Record, []int64, error)) (arrow.Record, []int64) {
+				result, err := ts.Segments[0].Search(t.Context(), ts.SearchReq)
+				require.NoError(t, err)
+				defer result.Release()
+				_, err = segcore.PrepareSearchResultsForExport(t.Context(), plan, ts.SearchReq.PlaceholderGroup(),
+					[]*segcore.SearchResult{result}, []int64{nq}, []int64{topK})
+				require.NoError(t, err)
+				record, chunks, err := call(result)
+				require.NoError(t, err)
+				return record, chunks
+			}
+			compare := func(rowsPerNQ int64) {
+				want, wantChunks := export(func(result *segcore.SearchResult) (arrow.Record, []int64, error) {
+					return segcore.ExportSearchResultAsArrowRecordBatchWithInputPlan(t.Context(), result, plan, nil)
+				})
+				defer want.Release()
+				got, gotChunks := export(func(result *segcore.SearchResult) (arrow.Record, []int64, error) {
+					return segcore.ExportSearchResultSystemColumns(t.Context(), result, plan)
+				})
+				defer got.Release()
+
+				require.Equal(t, []int64{rowsPerNQ, rowsPerNQ, rowsPerNQ}, wantChunks)
+				require.Equal(t, wantChunks, gotChunks)
+				require.True(t, want.Schema().Equal(got.Schema()), "want %s, got %s", want.Schema(), got.Schema())
+				require.True(t, array.RecordEqual(want, got), "want %s, got %s", want, got)
+			}
+			compare(topK)
+
+			// A segment without hits still has to export typed columns.
+			var deleted storage.PrimaryKeys
+			switch keys := ts.InsertData[0].Data[pkField.GetFieldID()].(type) {
+			case *storage.Int64FieldData:
+				int64Keys := storage.NewInt64PrimaryKeys(rows)
+				int64Keys.AppendRaw(keys.Data...)
+				deleted = int64Keys
+			case *storage.StringFieldData:
+				stringKeys := storage.NewVarcharPrimaryKeys(rows)
+				stringKeys.AppendRaw(keys.Data...)
+				deleted = stringKeys
+			}
+			require.NoError(t, ts.Segments[0].Delete(t.Context(), deleted, slices.Repeat([]typeutil.Timestamp{rows + 1}, rows)))
+			compare(0)
+		})
+	}
 }
 
 func TestExportSearchResultAsArrowRecordBatchWithInputPlan_NoCMemoryLeak(t *testing.T) {

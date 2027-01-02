@@ -81,6 +81,7 @@ type Options struct {
 	FilterOnly       bool
 	SkipSearchReq    bool
 	NullableVec      bool
+	PKType           schemapb.DataType // Int64 when unset
 	MutateInsertData func(segmentIdx int, data *storage.InsertData)
 }
 
@@ -110,11 +111,15 @@ func NewSegments(t *testing.T, numSegments int, msgLength int, opts Options) *Se
 	collectionID := CollectionID
 	partitionID := PartitionID
 
+	pkType := opts.PKType
+	if pkType == schemapb.DataType_None {
+		pkType = schemapb.DataType_Int64
+	}
 	var schema *schemapb.CollectionSchema
 	if opts.NullableVec {
-		schema = mock_segcore.GenTestCollectionSchemaWithNullableVec("test-late-mat", schemapb.DataType_Int64)
+		schema = mock_segcore.GenTestCollectionSchemaWithNullableVec("test-late-mat", pkType)
 	} else {
-		schema = mock_segcore.GenTestCollectionSchema("test-late-mat", schemapb.DataType_Int64, true)
+		schema = mock_segcore.GenTestCollectionSchema("test-late-mat", pkType, true)
 	}
 	indexMeta := mock_segcore.GenTestIndexMeta(collectionID, schema)
 

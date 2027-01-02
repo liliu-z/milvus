@@ -256,12 +256,8 @@ func (p *ViewSearchPart) Refine(ctx context.Context) error {
 func (p *ViewSearchPart) export(ctx context.Context) error {
 	// Segment export and L0 execution use this stage context concurrently.
 	local := Search{ctx: ctx, serverID: p.search.serverID}
-	var inputs *chain.DataFrameInputPlan
-	if p.chains.l0 != nil {
-		inputs = p.chains.l0.inputPlan
-	}
 	results := []*segments.SearchResult{p.result}
-	frames, err := local.exportSearchResultsAsArrow(results, p.request.Plan(), inputs)
+	frames, err := local.exportSearchResultsAsArrow(results, p.request.Plan(), p.chains.l0)
 	if err != nil {
 		return err
 	}

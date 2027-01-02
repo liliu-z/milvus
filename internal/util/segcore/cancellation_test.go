@@ -19,10 +19,13 @@ package segcore
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCancellationGuard_Creation(t *testing.T) {
@@ -49,23 +52,37 @@ func TestCancellationGuard_CloseIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	guard := NewCancellationGuard(ctx)
 
-	// Close should be safe to call
-	guard.Close()
+	released := 0
+	var release func(*CancellationGuard)
+	patch := mockey.Mock((*CancellationGuard).releaseSource).Origin(&release).To(func(g *CancellationGuard) {
+		released++
+		release(g)
+	}).Build()
+	defer patch.UnPatch()
 
-	// Note: Calling Close() twice would cause a panic due to closing
-	// a closed channel, so we only test single close here
+	guard.Close()
+	guard.Close()
+	require.Equal(t, 1, released)
+}
+
+// canceled reports whether the cancellation has reached the C source.
+func canceled(guard *CancellationGuard) bool {
+	select {
+	case <-guard.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func TestCancellationGuard_ContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	guard := NewCancellationGuard(ctx)
+	require.False(t, canceled(guard))
 
-	// Cancel the context
 	cancel()
 
-	// Give the goroutine time to process the cancellation
-	time.Sleep(10 * time.Millisecond)
-
+	require.Eventually(t, func() bool { return canceled(guard) }, 5*time.Second, time.Millisecond)
 	// Close should still work properly after context cancellation
 	guard.Close()
 }
@@ -79,8 +96,52 @@ func TestCancellationGuard_CloseBeforeContextCancel(t *testing.T) {
 	// Close the guard before context is canceled
 	guard.Close()
 
-	// Context cancel after guard close should not cause issues
+	// The released source must not be touched by a later cancellation.
 	cancel()
+	select {
+	case <-guard.done:
+		t.Fatal("cancellation used a released source")
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+// Close must not release the source under a cancellation that is still running.
+func TestCancellationGuard_CloseWaitsForCancellation(t *testing.T) {
+	var nativeCancelReturned atomic.Bool
+	started, resume := make(chan struct{}), make(chan struct{})
+	var cancelSource func(*CancellationGuard)
+	cancelPatch := mockey.Mock((*CancellationGuard).cancelSource).Origin(&cancelSource).To(func(g *CancellationGuard) {
+		close(started)
+		<-resume
+		cancelSource(g)
+		nativeCancelReturned.Store(true)
+	}).Build()
+	defer cancelPatch.UnPatch()
+	released := make(chan bool, 1)
+	var releaseSource func(*CancellationGuard)
+	releasePatch := mockey.Mock((*CancellationGuard).releaseSource).Origin(&releaseSource).To(func(g *CancellationGuard) {
+		released <- nativeCancelReturned.Load()
+		releaseSource(g)
+	}).Build()
+	defer releasePatch.UnPatch()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	guard := NewCancellationGuard(ctx)
+	cancel()
+	<-started
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		guard.Close()
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while the native cancellation was running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(resume)
+	<-closed
+	require.True(t, <-released, "the source must be released after the native cancellation returned")
 }
 
 func TestCancellationGuard_ConcurrentAccess(t *testing.T) {

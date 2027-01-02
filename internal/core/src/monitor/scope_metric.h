@@ -12,21 +12,30 @@
 #pragma once
 
 #include <chrono>
-#include <string>
 
-#define SCOPE_CGO_CALL_METRIC() \
-    ::milvus::monitor::FuncScopeMetric _scope_metric(__func__)
+#include "prometheus/histogram.h"
+
+// Resolve the labeled histogram once per function. A lookup takes the lock of
+// the whole family and copies the bucket boundaries.
+#define SCOPE_CGO_CALL_METRIC()                           \
+    static auto& _scope_histogram =                       \
+        ::milvus::monitor::GetCgoCallHistogram(__func__); \
+    ::milvus::monitor::FuncScopeMetric _scope_metric(__func__, _scope_histogram)
 
 namespace milvus::monitor {
 
+prometheus::Histogram&
+GetCgoCallHistogram(const char* func);
+
 class FuncScopeMetric {
  public:
-    FuncScopeMetric(const char* f);
+    FuncScopeMetric(const char* func, prometheus::Histogram& histogram);
 
     ~FuncScopeMetric();
 
  private:
-    std::string func_;
+    const char* func_;
+    prometheus::Histogram& histogram_;
     std::chrono::high_resolution_clock::time_point start_;
 };
 
