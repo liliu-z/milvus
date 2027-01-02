@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,8 +118,6 @@ type SearchTask struct {
 	isRecallEvaluation     bool
 	// singleRead is LegacySearchRequest.SingleRead.
 	singleRead bool
-	// shardBarriers is LegacySearchRequest.ShardBarrierMVCC.
-	shardBarriers map[string]uint64
 	// planOnly marks a task that runs PreExecute only, never Execute.
 	// PreExecute then skips embedding the query text through the
 	// collection's model provider; a new PreExecute step that calls a query
@@ -193,11 +192,6 @@ func (t *SearchTask) SetCountFeatures(v bool) {
 // MarkSingleRead states that the user's answer comes from this search alone.
 func (t *SearchTask) MarkSingleRead() {
 	t.singleRead = true
-}
-
-// SetShardBarriers fixes the snapshot of each vchannel in barriers.
-func (t *SearchTask) SetShardBarriers(barriers map[string]uint64) {
-	t.shardBarriers = barriers
 }
 
 // featureSink is where this task's feature hooks mark, or nil when the task
@@ -344,23 +338,9 @@ func (t *SearchTask) IsTopkReduce() bool {
 	return t.isTopkReduce
 }
 
-// RecallSnapshot is nil unless the query hook chose to evaluate the recall of
-// this search. It then holds the barriers that make the ground truth search read
-// what this search read, whatever level the user asked for. A scalar barrier
-// suffices: neither frontier of a plan has an event between itself and the later
-// one. A search that is no single read gets none, so each of its reads samples
-// its own snapshot.
-func (t *SearchTask) RecallSnapshot() map[string]uint64 {
-	if !t.isRecallEvaluation {
-		return nil
-	}
-	barriers := make(map[string]uint64, len(t.queryViewPlans))
-	if t.singleRead {
-		for _, plan := range t.queryViewPlans {
-			barriers[plan.ShardID.VChannel] = max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())
-		}
-	}
-	return barriers
+// IsRecallEvaluation reports whether the search ran in recall-evaluation mode.
+func (t *SearchTask) IsRecallEvaluation() bool {
+	return t.isRecallEvaluation
 }
 
 func (t *SearchTask) CanSkipAllocTimestamp() bool {
@@ -379,6 +359,18 @@ func (t *SearchTask) CanSkipAllocTimestamp() bool {
 func IsSearchIteratorRequest(req *milvuspb.SearchRequest) bool {
 	// Hybrid searches use the top-level parameters for ranking.
 	return len(req.GetSubReqs()) == 0 && isSearchIterator(req.GetSearchParams())
+}
+
+// MayEvaluateRecall reports whether the search params contain RecallCalculationKey
+// at any depth and with any value. What the value means is up to the query hook.
+func MayEvaluateRecall(req *milvuspb.SearchRequest) bool {
+	contains := func(kv *commonpb.KeyValuePair) bool {
+		return kv.GetKey() == RecallCalculationKey || strings.Contains(kv.GetValue(), RecallCalculationKey)
+	}
+	return slices.ContainsFunc(req.GetSearchParams(), contains) ||
+		slices.ContainsFunc(req.GetSubReqs(), func(sub *milvuspb.SubSearchRequest) bool {
+			return slices.ContainsFunc(sub.GetSearchParams(), contains)
+		})
 }
 
 func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
@@ -1736,7 +1728,6 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		result, err := legacy.Search(ctx, &queryclient.LegacySearchRequest{
 			Req:                    searchRequest,
 			BarrierMVCC:            t.MvccTimestamp,
-			ShardBarrierMVCC:       t.shardBarriers,
 			SingleRead:             t.singleRead,
 			AllowStreaming:         enableReduceStream,
 			ReduceStreamChunkBytes: reduceStreamChunkBytes,

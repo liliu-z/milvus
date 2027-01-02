@@ -103,16 +103,10 @@ and ANN stages, Hybrid sub-searches, and the second percentile round. These
 requests plan two reads, and Proxy does not set the flag for either:
 
 - a search by primary key, which first queries the vectors;
-- a `calc_distance` reference expression, which first queries the reference vector.
-
-An external query hook can choose to evaluate the recall of a search, which
-compares it with a ground truth search. The hook runs after planning, so that
-search already carries the flag. Its result stands, and Proxy plans the ground
-truth at the same snapshot: `barrier_mvcc` of each shard is the later frontier of
-the plan that the search used there. That is the same snapshot in any View, because
-neither frontier has an event between itself and the later one. Hybrid searches
-have no ground truth. The ground truth of a search by primary key samples its own
-snapshots, as the search does.
+- a `calc_distance` reference expression, which first queries the reference vector;
+- a Search whose params contain `enable_recall_calculation`, at any depth and with any
+  value. The external query hook that reads the key can have Proxy compare the search
+  with a ground truth search.
 
 `single_read` belongs to the plan request only. The Search or Query request that
 workers execute keeps the user's consistency level. Requests with a barrier or an

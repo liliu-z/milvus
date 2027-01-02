@@ -189,7 +189,7 @@ func TestSearchReturnsAutoLoadFailureAfterFirstAttempt(t *testing.T) {
 					return loadErr
 				}).Build()
 			searchMock := mockey.Mock((*Proxy).search).Return(
-				&milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, nil, nil).Build()
+				&milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, false, nil).Build()
 			defer readinessMock.UnPatch()
 			defer searchMock.UnPatch()
 
@@ -1025,23 +1025,19 @@ func TestDQLAutoLoadRetryPreservesSearchFallbackAndRecall(t *testing.T) {
 			}).Build()
 			defer ready.UnPatch()
 			calls := 0
-			search := mockey.Mock((*Proxy).search).To(func(_ *Proxy, _ context.Context, _ *milvuspb.SearchRequest, _ requestUsage, optimized bool, groundTruthOf map[string]uint64, _ bool) (*milvuspb.SearchResults, bool, bool, map[string]uint64, error) {
-				var snapshot map[string]uint64
-				if mode == "recall" {
-					snapshot = map[string]uint64{"channel": 10}
-				}
+			search := mockey.Mock((*Proxy).search).To(func(_ *Proxy, _ context.Context, _ *milvuspb.SearchRequest, _ requestUsage, optimized, recall bool, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
 				calls++
 				if calls == 1 {
 					require.True(t, optimized)
-					return &milvuspb.SearchResults{Status: merr.Success()}, mode == "fallback", mode == "fallback", snapshot, nil
+					return &milvuspb.SearchResults{Status: merr.Success()}, mode == "fallback", mode == "fallback", mode == "recall", nil
 				}
 				if calls == 2 {
 					require.False(t, optimized)
-					require.Equal(t, snapshot, groundTruthOf)
+					require.Equal(t, mode == "recall", recall)
 					err := merr.Wrap(merr.ErrQueryViewNotReady, "released during extra search")
-					return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, nil, err
+					return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, false, err
 				}
-				return &milvuspb.SearchResults{Status: merr.Success()}, false, false, nil, nil
+				return &milvuspb.SearchResults{Status: merr.Success()}, false, false, false, nil
 			}).Build()
 			defer search.UnPatch()
 			resp, err := node.Search(context.Background(), &milvuspb.SearchRequest{DbName: "db", CollectionName: "collection"})

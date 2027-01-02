@@ -44,7 +44,7 @@ func TestOperatorCancelWhileWaitingForAutoLoad(t *testing.T) {
 	oldRateCol := rateCol
 	t.Cleanup(func() { rateCol = oldRateCol })
 	search := mockey.Mock((*Proxy).search).Return(
-		&milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, nil, nil).Build()
+		&milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, false, nil).Build()
 	hybrid := mockey.Mock((*Proxy).hybridSearch).Return(
 		&milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, nil).Build()
 	query := mockey.Mock((*Proxy).executeQuery).Return(
@@ -123,8 +123,8 @@ func TestExecuteDQLChildCompletionKeepsParentCancelable(t *testing.T) {
 	enableAutoLoad(t)
 	oldRateCol := rateCol
 	t.Cleanup(func() { rateCol = oldRateCol })
-	search := mockey.Mock((*Proxy).search).To(func(*Proxy, context.Context, *milvuspb.SearchRequest, requestUsage, bool, map[string]uint64, bool) (*milvuspb.SearchResults, bool, bool, map[string]uint64, error) {
-		return &milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, nil, nil
+	search := mockey.Mock((*Proxy).search).To(func(*Proxy, context.Context, *milvuspb.SearchRequest, requestUsage, bool, bool, bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
+		return &milvuspb.SearchResults{Status: merr.Status(merr.ErrCollectionNotLoaded)}, false, false, false, nil
 	}).Build()
 	t.Cleanup(func() { search.UnPatch() })
 	p := NewExecuteDQLTestProxy(t, 1, 1)

@@ -61,8 +61,8 @@ func TestDQLIteratorViewRefresh(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			search := mockey.Mock((*Proxy).search).Return(mockey.Sequence(
-				&milvuspb.SearchResults{Status: merr.Status(merr.ErrQueryViewNotReady)}, false, false, nil, nil,
-			).Then(&milvuspb.SearchResults{Status: merr.Success()}, false, false, nil, nil)).Build()
+				&milvuspb.SearchResults{Status: merr.Status(merr.ErrQueryViewNotReady)}, false, false, false, nil,
+			).Then(&milvuspb.SearchResults{Status: merr.Success()}, false, false, false, nil)).Build()
 			defer search.UnPatch()
 
 			resp, err := node.Search(t.Context(), req)

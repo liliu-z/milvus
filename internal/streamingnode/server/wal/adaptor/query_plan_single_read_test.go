@@ -2,9 +2,8 @@ package adaptor
 
 import (
 	"context"
-	"math"
 	"strconv"
-	"sync/atomic"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,22 +53,17 @@ type singleReadCluster struct {
 	distance float32
 }
 
-// Ticks are relative to base. single and barrier are what Proxy sent.
+// Ticks are relative to base. single is the flag that Proxy sent.
 type singleReadPlan struct {
 	growing, transforming uint64
 	single                bool
-	barrier               uint64
 }
 
-// singleReadRecallHook evaluates the recall in a number of calls and not in later
-// ones, like a hook that samples each call. Sub-searches call it concurrently.
-type singleReadRecallHook struct {
-	optimizers.QueryHook
-	remaining atomic.Int32
-}
+// singleReadRecallHook evaluates the recall when the search params ask for it.
+type singleReadRecallHook struct{ optimizers.QueryHook }
 
-func (h *singleReadRecallHook) Run(params map[string]any) error {
-	params[common.RecallEvalKey] = h.remaining.Add(-1) >= 0
+func (singleReadRecallHook) Run(params map[string]any) error {
+	params[common.RecallEvalKey] = strings.Contains(params[common.SearchParamKey].(string), "enable_recall_calculation")
 	return nil
 }
 
@@ -96,11 +90,7 @@ func (c *singleReadCluster) GetQueryPlan(ctx context.Context, shard qviews.Shard
 	if err != nil {
 		return nil, err
 	}
-	planned := singleReadPlan{growing: pair.GetGrowingTimetick() - c.base, transforming: pair.GetTransformingTimetick() - c.base, single: req.GetSingleRead()}
-	if req.GetBarrierMvcc() != 0 {
-		planned.barrier = req.GetBarrierMvcc() - c.base
-	}
-	c.plans = append(c.plans, planned)
+	c.plans = append(c.plans, singleReadPlan{pair.GetGrowingTimetick() - c.base, pair.GetTransformingTimetick() - c.base, req.GetSingleRead()})
 	if len(c.plans) == 1 {
 		c.deliver()
 	}
@@ -187,7 +177,6 @@ func (c *singleReadCluster) SearchOnView(_ context.Context, _ qviews.WorkNode, r
 
 // The upsert was acknowledged before the request, and nothing is written during it.
 // A single read may miss the upsert. Two reads that are combined must agree on it.
-// The ground truth of a recall evaluation reads what the evaluated search read.
 func TestOnlySingleReadsUseTheDeliveredPrefix(t *testing.T) {
 	resource.InitForTest(t)
 	params := paramtable.Get()
@@ -224,31 +213,13 @@ func TestOnlySingleReadsUseTheDeliveredPrefix(t *testing.T) {
 		require.NoError(t, merr.CheckRPCCall(rsp, err))
 		require.Empty(t, rsp.GetResults().GetRecalls())
 	}
-	// id is the row found, which the ground truth must find too.
-	recallSearch := func(id int64) run {
-		return func(t *testing.T, p *proxy.Proxy, level commonpb.ConsistencyLevel, _ uint64) {
-			rsp, err := p.Search(t.Context(), searchRequest(level))
-			require.NoError(t, merr.CheckRPCCall(rsp, err))
-			require.Equal(t, []float32{1}, rsp.GetResults().GetRecalls())
-			require.Equal(t, []int64{id}, rsp.GetResults().GetIds().GetIntId().GetData())
-		}
-	}
-	hybridSearch := func(t *testing.T, p *proxy.Proxy, level commonpb.ConsistencyLevel, _ uint64) {
-		rsp, err := p.HybridSearch(t.Context(), &milvuspb.HybridSearchRequest{
-			DbName: "catalog", CollectionName: "ready", ConsistencyLevel: level,
-			Requests:   []*milvuspb.SearchRequest{searchRequest(level), searchRequest(level)},
-			RankParams: kv("strategy", "rrf", "params", `{"k":60}`, "limit", "1"),
-		})
-		require.NoError(t, merr.CheckRPCCall(rsp, err))
-		require.Equal(t, []int64{1}, rsp.GetResults().GetIds().GetIntId().GetData())
-		require.Empty(t, rsp.GetResults().GetRecalls())
-	}
-	searchByPK := func(t *testing.T, p *proxy.Proxy, level commonpb.ConsistencyLevel, _ uint64) {
+	recallSearch := func(t *testing.T, p *proxy.Proxy, level commonpb.ConsistencyLevel, _ uint64) {
 		req := searchRequest(level)
-		req.SearchInput = &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{2}}}}}
+		req.SearchParams = append(req.SearchParams[:3:3], kv("params", `{"enable_recall_calculation":true}`)...)
 		rsp, err := p.Search(t.Context(), req)
 		require.NoError(t, merr.CheckRPCCall(rsp, err))
 		require.Equal(t, []int64{2}, rsp.GetResults().GetIds().GetIntId().GetData())
+		require.Equal(t, []float32{1}, rsp.GetResults().GetRecalls())
 	}
 	query := func(iterator bool, extra ...string) run {
 		return func(t *testing.T, p *proxy.Proxy, level commonpb.ConsistencyLevel, upserted uint64) {
@@ -267,42 +238,40 @@ func TestOnlySingleReadsUseTheDeliveredPrefix(t *testing.T) {
 	calcDistance := []string{"calc_distance", `{"metric_type":"L2","field":"embedding","vector":"id == 2","output_name":"distance"}`}
 
 	// The upsert is the Insert at 300 with the Delete at 250.
-	delivered, latest := singleReadPlan{200, 100, true, 0}, singleReadPlan{350, 250, false, 0}
-	fixed := singleReadPlan{300, 250, false, 300}
-	// Nothing was transformed in (100, 200], so this is what delivered reads.
-	deliveredAgain := singleReadPlan{200, 200, false, 200}
-	relaxed := []commonpb.ConsistencyLevel{commonpb.ConsistencyLevel_Bounded, commonpb.ConsistencyLevel_Eventually}
-	strong := []commonpb.ConsistencyLevel{commonpb.ConsistencyLevel_Strong}
-	const none, always = -1, math.MaxInt32
+	delivered, latest := singleReadPlan{200, 100, true}, singleReadPlan{350, 250, false}
+	const none = -1
 	for _, tc := range []struct {
 		name       string
-		levels     []commonpb.ConsistencyLevel
 		run        run
-		recall     int32 // The calls in which the query hook turns it on.
 		olderProxy bool
 		plans      []singleReadPlan
 		distance   float32
 	}{
 		{name: "search", run: search, plans: []singleReadPlan{delivered}, distance: 0.25},
 		{name: "query", run: query(false), plans: []singleReadPlan{delivered}, distance: none},
-		{name: "hybrid search", run: hybridSearch, plans: []singleReadPlan{delivered}, distance: 0.25},
+		{name: "hybrid search", run: func(t *testing.T, p *proxy.Proxy, level commonpb.ConsistencyLevel, _ uint64) {
+			rsp, err := p.HybridSearch(t.Context(), &milvuspb.HybridSearchRequest{
+				DbName: "catalog", CollectionName: "ready", ConsistencyLevel: level,
+				Requests:   []*milvuspb.SearchRequest{searchRequest(level), searchRequest(level)},
+				RankParams: kv("strategy", "rrf", "params", `{"k":60}`, "limit", "1"),
+			})
+			require.NoError(t, merr.CheckRPCCall(rsp, err))
+		}, plans: []singleReadPlan{delivered}, distance: 0.25},
 		{name: "search from an older Proxy", run: search, olderProxy: true, plans: []singleReadPlan{latest}},
 		{name: "query from an older Proxy", run: query(false), olderProxy: true, plans: []singleReadPlan{latest}, distance: none},
-		{name: "query iterator", run: query(true), plans: []singleReadPlan{fixed}, distance: none},
-		{name: "search by primary key", run: searchByPK, plans: []singleReadPlan{latest, latest}},
+		{name: "query iterator", run: query(true), plans: []singleReadPlan{{300, 250, false}}, distance: none},
+		{name: "search by primary key", run: func(t *testing.T, p *proxy.Proxy, level commonpb.ConsistencyLevel, _ uint64) {
+			req := searchRequest(level)
+			req.SearchInput = &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{2}}}}}
+			rsp, err := p.Search(t.Context(), req)
+			require.NoError(t, merr.CheckRPCCall(rsp, err))
+			require.Equal(t, []int64{2}, rsp.GetResults().GetIds().GetIntId().GetData())
+		}, plans: []singleReadPlan{latest, latest}},
 		{name: "calc_distance", run: query(false, calcDistance...), plans: []singleReadPlan{latest, latest}},
-		{name: "calc_distance in an iterator", run: query(true, calcDistance...), plans: []singleReadPlan{latest, fixed}},
-		// The hook decides after the search is planned. Only a Search has a ground truth.
-		{name: "evaluated search", recall: always, run: recallSearch(1), plans: []singleReadPlan{delivered, deliveredAgain}, distance: 0.25},
-		{name: "evaluated search, once", recall: 1, run: recallSearch(1), plans: []singleReadPlan{delivered, deliveredAgain}, distance: 0.25},
-		{name: "evaluated search", levels: strong, recall: always, run: recallSearch(2), plans: []singleReadPlan{{350, 250, true, 0}, {350, 250, false, 350}}},
-		{name: "evaluated hybrid search", recall: always, run: hybridSearch, plans: []singleReadPlan{delivered}, distance: 0.25},
-		{name: "evaluated search by primary key", recall: always, run: searchByPK, plans: []singleReadPlan{latest, latest, latest, latest}},
+		{name: "calc_distance in an iterator", run: query(true, calcDistance...), plans: []singleReadPlan{latest, {300, 250, false}}},
+		{name: "search and its ground truth", run: recallSearch, plans: []singleReadPlan{latest, latest}},
 	} {
-		if tc.levels == nil {
-			tc.levels = relaxed
-		}
-		for _, level := range tc.levels {
+		for _, level := range []commonpb.ConsistencyLevel{commonpb.ConsistencyLevel_Bounded, commonpb.ConsistencyLevel_Eventually} {
 			t.Run(tc.name+"/"+level.String(), func(t *testing.T) {
 				mockey.PatchConvey("request", t, func() {
 					base := tsoutil.ComposeTSByTime(time.Now().Add(-time.Second))
@@ -313,13 +282,7 @@ func TestOnlySingleReadsUseTheDeliveredPrefix(t *testing.T) {
 					}).Build()
 					mockey.Mock((*ratelimitutil.RateCollector).Add).Return().Build() // Proxy.Init creates the collector.
 					cluster := &singleReadCluster{base: base, writer: w, deliver: deliver, olderProxy: tc.olderProxy, distance: none}
-					config := queryclient.ViewQueryClientConfig{MaxRetries: 1}
-					if tc.recall > 0 {
-						hook := &singleReadRecallHook{}
-						hook.remaining.Store(tc.recall)
-						config.QueryHook = hook
-					}
-					client := queryclient.NewLegacyViewQueryClient(config, cluster, cluster, cluster)
+					client := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{MaxRetries: 1, QueryHook: singleReadRecallHook{}}, cluster, cluster, cluster)
 					defer client.Close()
 					p := proxy.NewExecuteDQLTestProxy(t, 1, 1)
 					proxy.SetExecuteDQLSearchDependenciesForTest(p, singleReadCache(t), client)
