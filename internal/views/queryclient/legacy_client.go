@@ -54,7 +54,7 @@ type LegacySearchRequest struct {
 	AllowStreaming bool
 	// ReduceStreamChunkBytes is the server setting captured for this request.
 	ReduceStreamChunkBytes int
-	// RetryErrors retain failed workers from earlier whole-Proxy stream attempts.
+	// RetryErrors retain the failures of earlier whole-Proxy attempts.
 	RetryErrors []error
 }
 
@@ -94,7 +94,7 @@ type LegacyQueryRequest struct {
 	AllowStreaming bool
 	// ReduceStreamChunkBytes is the server setting captured for this request.
 	ReduceStreamChunkBytes int
-	// RetryErrors retain failed workers from earlier whole-Proxy stream attempts.
+	// RetryErrors retain the failures of earlier whole-Proxy attempts.
 	RetryErrors []error
 	// Plans binds an internal requery to the original Search attempt. Non-nil
 	// (including empty) never resolves a new schema, view or MVCC.
@@ -224,6 +224,7 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 				MVCC:            req.MVCC,
 				BarrierMVCC:     req.BarrierMVCC,
 				Reducer:         collector,
+				retryErrors:     req.RetryErrors,
 			})
 			if err != nil {
 				return err
@@ -385,6 +386,7 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 				MVCC:        req.MVCC,
 				BarrierMVCC: req.BarrierMVCC,
 				Reducer:     collector,
+				retryErrors: req.RetryErrors,
 			})
 			if err != nil {
 				return err

@@ -145,16 +145,7 @@ func BenchmarkSmallResult(b *testing.B) {
 		return &internalpb.SearchRequest{Nq: 1, Topk: rows, MetricType: "IP", PlaceholderGroup: placeholder, SerializedExprPlan: plan}
 	}
 	search := func(client queryclient.Client, rows int64) error {
-		task := pathSearchTask(context.Background(), schema, client, request(rows), rows, 0)
-		return merr.Combine(task.Execute(task.ctx), task.PostExecute(task.ctx))
-	}
-	hybrid := func(client queryclient.Client, rows int64) error {
-		sub := request(rows)
-		req := &internalpb.SearchRequest{Nq: 1, IsAdvanced: true}
-		for field := int64(0); field < 2; field++ {
-			req.SubReqs = append(req.SubReqs, &internalpb.SubSearchRequest{Nq: 1, Topk: rows, MetricType: "IP", FieldId: field, PlaceholderGroup: placeholder, SerializedExprPlan: sub.SerializedExprPlan})
-		}
-		task := pathSearchTask(context.Background(), schema, client, req, rows, 0)
+		task := pathSearchTask(context.Background(), schema, client, request(rows))
 		return merr.Combine(task.Execute(task.ctx), task.PostExecute(task.ctx))
 	}
 	query := func(client queryclient.Client, rows int64) error {
@@ -171,9 +162,9 @@ func BenchmarkSmallResult(b *testing.B) {
 		name string
 		rows int64
 		run  func(queryclient.Client, int64) error
-	}{{"search_top10", 10, search}, {"search_top1000", 1000, search}, {"hybrid_top10", 10, hybrid}, {"query_limit10", 10, query}} {
+	}{{"search_top10", 10, search}, {"search_top1000", 1000, search}, {"query_limit10", 10, query}} {
 		rng := rand.New(rand.NewSource(1))
-		workers := &pathWorkers{nodes: 4, searches: make(map[string][]*internalpb.SearchResults), queries: make(map[string]*internalpb.RetrieveResults)}
+		workers := &pathWorkers{nodes: 4, searches: make(map[string]*internalpb.SearchResults), queries: make(map[string]*internalpb.RetrieveResults)}
 		for shard, channel := range pathChannels {
 			for node := int64(0); node < workers.nodes; node++ {
 				ids := make([]int64, tc.rows) // Distinct rows of each worker.
@@ -181,11 +172,9 @@ func BenchmarkSmallResult(b *testing.B) {
 					ids[i] = (int64(i)*workers.nodes+node)*int64(len(pathChannels)) + int64(shard)
 				}
 				key := pathWorkerKey(channel, node)
-				for range 2 {
-					result := pathSearchResult(rng, [][]int64{slices.Clone(ids)}, tc.rows, "IP")
-					result.ResultData.FieldsData = result.ResultData.FieldsData[:1] // Only the primary key.
-					workers.searches[key] = append(workers.searches[key], result)
-				}
+				result := pathSearchResult(rng, [][]int64{slices.Clone(ids)}, tc.rows, "IP")
+				result.ResultData.FieldsData = result.ResultData.FieldsData[:1] // Only the primary key.
+				workers.searches[key] = result
 				workers.queries[key] = pathQueryResult(ids, 1)
 			}
 		}

@@ -6312,7 +6312,6 @@ func TestSearchTask_HybridSubSearchFunctionChains(t *testing.T) {
 		old := item.GetValue()
 		t.Cleanup(func() { require.NoError(t, params.Save(item.Key, old)) })
 		require.NoError(t, params.Save(item.Key, "true"))
-		streamSmallResults(t)
 		legacy := &fakeLegacyQueryClient{searchResult: &queryclient.LegacySearchResult{SubStreams: streams}}
 		task.viewQueryClient = &fakeLegacyViewQueryClient{legacy: legacy}
 		require.NoError(t, task.executeByQueryView(ctx))

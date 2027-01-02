@@ -133,27 +133,26 @@ Unsupported reranking remains Batch, as does retained-plan requery. Exact gates:
 
 A worker builds its complete result before splitting it. If that result fits one
 Chunk, both paths send the same single message and Proxy retains the same bytes,
-so Streaming Reduce saves no memory. It still opens one RPC per worker for every
-Hybrid sub-search, where Batch sends one per worker, and gives up adaptive replica
-selection and hedging. Proxy therefore uses Batch when one worker's complete
-result cannot exceed `chunkBytes` or `quotaAndLimits.limits.maxOutputSize`:
+so Streaming Reduce saves no memory. It still pays for a stream per worker and
+gives up adaptive replica selection and hedging. Proxy therefore uses Batch for an
+ordinary Search or a Query when one worker's complete result cannot exceed
+`chunkBytes` or `quotaAndLimits.limits.maxOutputSize`:
 [limits](../../../internal/proxy/dql/reduce_path.go).
 
-- Rows are at most `nq * topK` for Search (the sum over sub-searches for Hybrid),
-  the limit for Query, the number of keys for an unlimited lookup by primary
-  keys, or the number of states of a global aggregate.
+- Rows are at most `nq * topK` for Search, the limit for Query, the number of keys
+  for an unlimited lookup by primary keys, or the number of states of a global
+  aggregate.
 - A row has the columns that the plan returns: the primary key, rerank inputs,
   sort keys, the `calc_distance` vector, and the output fields unless requery
   reads them later. Each must have a fixed width: a number, a Boolean, a timestamp
   or a dense vector.
-- A Hybrid request is itself no larger than `chunkBytes`. Batch sends all its
-  sub-searches to a worker in one message, and the worker may not admit that
-  message although it receives each sub-search alone.
 - Everything else keeps streaming: VARCHAR (also as primary key), ARRAY, JSON (with
   dynamic fields), GEOMETRY, TEXT, sparse vector and vector array columns, grouped
-  Search, Hybrid and Query, other unlimited Query, element-level Query, QueryScan
-  computed columns, external collections, and Query iterators with
-  `reduce_stop_for_best`, whose workers can return more rows than the page.
+  Search and Query, other unlimited Query, element-level Query, QueryScan computed
+  columns, external collections, and Query iterators with `reduce_stop_for_best`,
+  whose workers can return more rows than the page.
+- Hybrid always streams. Batch sends, returns and requeries all its sub-searches in
+  one message per worker, which the limits above do not cover.
 
 The limit must be real, not an estimate, because the paths count
 `maxOutputSize` differently: Batch Search counts each shard before pagination,
@@ -162,16 +161,17 @@ can reject a result. `max_length` and `max_capacity` are not such limits. They
 can be lowered while longer rows stay readable, and the schema version does not
 always tell: releases before 2.6.6 lowered `max_length` without a new version, and a
 collection restored from a snapshot or a backup starts at version 0 with the
-source rows. Groups stream because Batch orders equal grouped Hybrid candidates by
-arrival and leaves group values out of the quota.
+source rows. Groups stream because Batch leaves group values out of the quota.
 
 Batch Query rejects a primary key that two vchannels return beyond `LIMIT`, which
 Streaming Reduce does not read.
 
-Proxy repeats these Batch requests as a whole for the same errors and with the
-same budget as Streaming Reduce, after the retries within each shard. Requests
-that cannot stream, or do not because `proxy.reduceStream.enabled` is off, still
-fail after the shard retries.
+When a shard exhausts its retries on a worker failure, Proxy repeats these Batch
+requests as a whole, with the same budget as Streaming Reduce and without another
+hedge. Exhausted retries of planning or filtering end the request, as they do while
+a stream opens, so that Proxy can refresh the schema. Requests that cannot stream,
+or do not because `proxy.reduceStream.enabled` is off, still fail after the shard
+retries.
 
 ### Limits and Verification
 

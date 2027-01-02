@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -143,7 +144,8 @@ func TestToMilvusErrorCancellationAndTransport(t *testing.T) {
 	}
 }
 
-func TestBatchErrorKeepsRetryDecision(t *testing.T) {
+func TestOnlyWorkerFailuresRepeatBatchRequests(t *testing.T) {
+	enableTwoStageSearch(t)
 	require.False(t, RetryableRequestError(nil))
 	for _, tc := range []struct {
 		source error
@@ -160,13 +162,36 @@ func TestBatchErrorKeepsRetryDecision(t *testing.T) {
 		{io.EOF, false},
 		{viewerror.NewGRPCStatusFromError(merr.ErrServiceTooManyRequests).Err(), false},
 	} {
-		got := toBatchError(tc.source)
-		requireBusinessError(t, got)
-		require.Equal(t, merr.Status(ToMilvusError(tc.source)), merr.Status(got))
-		require.Equal(t, tc.want, RetryableRequestError(tc.source), tc.source)
-		require.Equal(t, tc.want, RetryableRequestError(ToMilvusError(got)), tc.source)
+		for _, adaptive := range []bool{false, true} {
+			for _, failed := range []string{"plan", "filter", "search"} {
+				fail := func(stage string) error {
+					if stage == failed {
+						return tc.source
+					}
+					return nil
+				}
+				planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					return twoStageResponse(t, shard), fail("plan")
+				}}
+				service := &adaptiveTestService{search: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+					stage := "search"
+					if req.GetExecutionOptions().GetFilterOnly() {
+						stage = "filter"
+					}
+					return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, fail(stage)
+				}}
+				shards := adaptiveTestClient(planner, service)
+				if !adaptive {
+					shards.selectionConfig = nil
+				}
+				client := &legacyClient{shardClient: shards, shardResolver: &legacyResolver{vchannels: []string{"channel"}}}
+				_, err := client.Search(t.Context(), &LegacySearchRequest{Req: &internalpb.SearchRequest{}})
+				requireBusinessError(t, err)
+				require.Equal(t, merr.Code(ToMilvusError(tc.source)), merr.Code(err))
+				require.Equal(t, tc.want && failed == "search", RetryableRequestError(err), "%s: %v", failed, tc.source)
+			}
+		}
 	}
-	require.False(t, RetryableRequestError(merr.WrapErrServiceUnavailableMsg("no original error")))
 }
 
 func TestPublicQueryEntrypointsNormalizeEarlyErrors(t *testing.T) {

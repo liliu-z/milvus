@@ -1136,6 +1136,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 				return ctx.Err()
 			}
 			if streamable && queryclient.RetryableRequestError(err) {
+				request.RetryErrors = append(request.RetryErrors, err)
 				lastErr = err
 				continue
 			}

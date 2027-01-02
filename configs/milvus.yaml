@@ -570,8 +570,8 @@ proxy:
   queryNodePooling:
     size: 10 # the size for shardleader(querynode) client pool
   reduceStream:
-    enabled: true # Refreshable. Route supported new requests through Streaming Reduce when a worker result may need more than one Chunk (chunkBytes). Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false, or small results) use adaptive replica selection and hedging.
-    chunkBytes: 262144 # Refreshable. Reducible-payload byte threshold captured once per request. A request whose worker results always fit one Chunk uses batch reduction. Invalid or non-positive values use the default of 262144 bytes.
+    enabled: true # Refreshable. Route supported new requests through Streaming Reduce, except an ordinary Search or Query whose worker results always fit one Chunk (chunkBytes). Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false, or small results) use adaptive replica selection and hedging.
+    chunkBytes: 262144 # Refreshable. Reducible-payload byte threshold captured once per request. An ordinary Search or Query whose worker results always fit one Chunk uses batch reduction. Invalid or non-positive values use the default of 262144 bytes.
     preAllocFactor: 1 # Fraction of the requested rows to reserve initially, rounded up. Use 0 for no initial reservation or 1 for the full page. Invalid values use 1.
   # The minimum data ratio required to return a partial search result instead of failing. The default of
   # 1 disables partial results: a search fails when the shard distribution is not fully serviceable.

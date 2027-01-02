@@ -16,8 +16,6 @@
 package dql
 
 import (
-	"google.golang.org/protobuf/proto"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -34,7 +32,7 @@ const rowOverheadBytes = 40
 // rows of the columns fieldIDs, always fits a single Chunk. A worker builds its
 // complete result before splitting it, so Proxy then retains the same message on
 // both paths: Streaming Reduce saves no memory, and costs one stream per worker
-// and sub-search without latency-weighted selection or hedging.
+// without latency-weighted selection or hedging.
 //
 // The paths count maxOutputSize differently, so the result must fit that quota
 // as well. Neither path can then reject it.
@@ -88,15 +86,14 @@ func fixedFieldBytes(field *schemapb.FieldSchema) int64 {
 }
 
 // resultFitsOneChunk sizes the first-stage result. Requery reads the remaining
-// output fields later, for the final hits only. Groups always stream: the Batch
-// reducers order equal candidates differently and leave group values out of the
-// output quota.
+// output fields later, for the final hits only. Groups always stream, because
+// the Batch quota does not count group values. So does Hybrid, because Batch
+// sends and requeries all its sub-searches together.
 func (t *SearchTask) resultFitsOneChunk(chunkBytes int) bool {
 	pk, err := t.schema.GetPkField()
-	if err != nil || t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0 {
+	if err != nil || t.GetIsAdvanced() || t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0 {
 		return false
 	}
-	// The same columns as in the plan of every sub-search.
 	fieldIDs := []int64{pk.GetFieldID()}
 	if t.rerankMeta != nil {
 		fieldIDs = append(fieldIDs, t.rerankMeta.GetInputFieldIDs()...)
@@ -104,20 +101,7 @@ func (t *SearchTask) resultFitsOneChunk(chunkBytes int) bool {
 	if !t.needRequery {
 		fieldIDs = append(fieldIDs, t.GetOutputFieldsId()...)
 	}
-	rows := t.GetNq() * t.GetTopk()
-	if t.GetIsAdvanced() {
-		// Batch sends all sub-searches to a worker in one message, which the
-		// worker may not admit although it receives each of them alone. It also
-		// returns all sub-results in one response.
-		if proto.Size(t.SearchRequest) > chunkBytes {
-			return false
-		}
-		rows = 0
-		for _, sub := range t.GetSubReqs() {
-			rows += sub.GetNq() * sub.GetTopk()
-		}
-	}
-	return fitsOneChunk(t.schema.CollectionSchema, fieldIDs, rows, chunkBytes)
+	return fitsOneChunk(t.schema.CollectionSchema, fieldIDs, t.GetNq()*t.GetTopk(), chunkBytes)
 }
 
 // resultFitsOneChunk leaves results without a limit on rows or on their width,
