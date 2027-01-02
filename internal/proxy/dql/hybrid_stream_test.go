@@ -46,7 +46,7 @@ func TestSearchTaskConsumesHybridStreamsWithIndependentWindows(t *testing.T) {
 		{Nq: 1, Topk: 2, MetricType: "L2", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER},
 	}
 	require.NoError(t, task.Execute(context.Background()))
-	require.Empty(t, task.resultBuf.Collect())
+	require.Empty(t, task.resultBuf)
 	require.Nil(t, task.reducedResult)
 	require.Len(t, task.reducedSubResults, 2)
 	require.Equal(t, []int64{20, 30, 40}, task.reducedSubResults[0].GetResults().GetIds().GetIntId().GetData())

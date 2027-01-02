@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -124,7 +123,7 @@ type SearchTask struct {
 	userOutputFields       []string
 	userDynamicFields      []string
 	highlighter            Highlighter
-	resultBuf              *typeutil.ConcurrentSet[*internalpb.SearchResults]
+	resultBuf              []*internalpb.SearchResults // In shard order: the reducers keep the first of equal candidates.
 	reducedResult          *milvuspb.SearchResults
 	reducedScoreInfo       searchScoreInfo
 	reducedSubResults      []*milvuspb.SearchResults
@@ -583,7 +582,6 @@ func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {
 		}
 	}
 
-	t.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
 	if t.GetCollectSearchReadUsage() {
 		if t.aggCtx != nil {
 			t.SearchReadFieldIds = append(t.SearchReadFieldIds, t.aggCtx.ReadFieldIDs()...)
@@ -1676,10 +1674,6 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 }
 
 func (t *SearchTask) executeByQueryView(ctx context.Context) error {
-	if t.resultBuf == nil {
-		t.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
-	}
-
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries or Hybrid sub-searches.
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
@@ -1727,9 +1721,7 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 		}
 		t.physicalHits = result.Hits
 		if result.Stream == nil && result.SubStreams == nil {
-			for _, searchResult := range result.Results {
-				t.resultBuf.Insert(searchResult)
-			}
+			t.resultBuf = result.Results
 			t.queryViewPlans = append([]queryclient.ShardPlan{}, result.Plans...)
 			return nil
 		}
@@ -2509,28 +2501,12 @@ func (t *SearchTask) collectSearchResults(ctx context.Context) ([]*internalpb.Se
 		mlog.Warn(ctx, "search task wait to finish timeout!")
 		return nil, merr.Wrapf(t.TraceCtx().Err(), "search task wait to finish timeout, msgID=%d", t.ID())
 	default:
-		toReduceResults := make([]*internalpb.SearchResults, 0)
 		mlog.Debug(ctx, "all searches are finished or canceled")
-		t.resultBuf.Range(func(res *internalpb.SearchResults) bool {
-			toReduceResults = append(toReduceResults, res)
+		for _, res := range t.resultBuf {
 			mlog.Debug(ctx, "proxy receives one search result",
 				mlog.Int64("sourceID", res.GetBase().GetSourceID()))
-			return true
-		})
-		// resultBuf is unordered, and the reducers keep the first of equal
-		// candidates. Restore the shard order that Streaming Reduce merges in.
-		shards := make(map[string]int, len(t.queryViewPlans))
-		for i, plan := range t.queryViewPlans {
-			shards[plan.ShardID.VChannel] = i
 		}
-		position := func(result *internalpb.SearchResults) int {
-			for channel := range result.GetChannelsMvcc() { // Exactly one per shard result.
-				return shards[channel]
-			}
-			return 0
-		}
-		slices.SortStableFunc(toReduceResults, func(a, b *internalpb.SearchResults) int { return position(a) - position(b) })
-		return toReduceResults, nil
+		return t.resultBuf, nil
 	}
 }
 

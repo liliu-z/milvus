@@ -394,7 +394,6 @@ func newQueryViewSearchTask(t *testing.T, legacy queryclient.LegacyClient, topK 
 			IsIterator:   true,
 		},
 		request:         &milvuspb.SearchRequest{DbName: "default"},
-		resultBuf:       typeutil.NewConcurrentSet[*internalpb.SearchResults](),
 		viewQueryClient: &fakeLegacyViewQueryClient{legacy: legacy},
 	}
 }
@@ -629,10 +628,9 @@ func TestSearchTaskExecuteUsesQueryViewLegacyClient(t *testing.T) {
 	require.Nil(t, task.reducedResult)
 
 	var sourceIDs []int64
-	task.resultBuf.Range(func(result *internalpb.SearchResults) bool {
+	for _, result := range task.resultBuf {
 		sourceIDs = append(sourceIDs, result.GetBase().GetSourceID())
-		return true
-	})
+	}
 	require.ElementsMatch(t, []int64{202}, sourceIDs)
 }
 
@@ -669,7 +667,7 @@ func TestSearchTaskExecuteConsumesReduceStream(t *testing.T) {
 
 	require.NoError(t, task.Execute(context.Background()))
 	require.Equal(t, 1, stream.closeCalls)
-	require.Empty(t, task.resultBuf.Collect())
+	require.Empty(t, task.resultBuf)
 	require.Equal(t, []int64{10}, task.reducedResult.GetResults().GetIds().GetIntId().GetData())
 	require.Equal(t, map[string]uint64{"replacement": 1}, task.queryChannelsTs)
 }

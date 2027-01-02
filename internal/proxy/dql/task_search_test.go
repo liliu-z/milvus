@@ -575,8 +575,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 		err = qt.PreExecute(ctx)
 		assert.NoError(t, err)
 
-		assert.NotNil(t, qt.resultBuf)
-		qt.resultBuf.Insert(&internalpb.SearchResults{})
+		qt.resultBuf = append(qt.resultBuf, &internalpb.SearchResults{})
 		err := qt.PostExecute(context.TODO())
 		assert.NoError(t, err)
 		assert.Equal(t, qt.result.GetStatus().GetErrorCode(), commonpb.ErrorCode_Success)
@@ -598,7 +597,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 		task := getSearchTask(t, name)
 		task.request.UseDefaultConsistency = true
 		require.NoError(t, task.PreExecute(ctx))
-		task.resultBuf.Insert(&internalpb.SearchResults{IsTopkReduce: true, IsRecallEvaluation: true})
+		task.resultBuf = append(task.resultBuf, &internalpb.SearchResults{IsTopkReduce: true, IsRecallEvaluation: true})
 		task.request.SearchParams = append(task.request.SearchParams, &commonpb.KeyValuePair{Key: TimefieldsKey, Value: "year"})
 		require.NoError(t, task.PostExecute(ctx))
 		require.True(t, task.isTopkReduce)
@@ -666,16 +665,15 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				result: &milvuspb.SearchResults{
 					Results: resultData,
 				},
-				resultBuf:  typeutil.NewConcurrentSet[*internalpb.SearchResults](),
 				tr:         timerecord.NewTimeRecorder("search"),
 				isIterator: true,
 			}
 			bytes, err := proto.Marshal(resultData)
 			assert.NoError(t, err)
-			qt.resultBuf.Insert(&internalpb.SearchResults{
+			qt.resultBuf = []*internalpb.SearchResults{{
 				MetricType: metricType,
 				SlicedBlob: bytes,
-			})
+			}}
 			return qt
 		}
 
@@ -761,8 +759,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 				}
 				blob, err := proto.Marshal(resultData)
 				assert.NoError(t, err)
-				qt.resultBuf = typeutil.NewConcurrentSet[*internalpb.SearchResults]()
-				qt.resultBuf.Insert(&internalpb.SearchResults{MetricType: metricType, SlicedBlob: blob})
+				qt.resultBuf = []*internalpb.SearchResults{{MetricType: metricType, SlicedBlob: blob}}
 
 				err = qt.PostExecute(ctx)
 				assert.NoError(t, err)
@@ -824,8 +821,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 		err = qt.PreExecute(ctx)
 		assert.NoError(t, err)
 
-		assert.NotNil(t, qt.resultBuf)
-		qt.resultBuf.Insert(&internalpb.SearchResults{})
+		qt.resultBuf = append(qt.resultBuf, &internalpb.SearchResults{})
 		err := qt.PostExecute(context.TODO())
 		assert.NoError(t, err)
 		assert.Equal(t, qt.resultSizeInsufficient, true)
@@ -842,8 +838,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 		err = qt.PreExecute(ctx)
 		assert.NoError(t, err)
 
-		assert.NotNil(t, qt.resultBuf)
-		qt.resultBuf.Insert(genTestSearchResultData(1, 10, schemapb.DataType_Float, testFloatField, fieldNameId[testFloatField], false))
+		qt.resultBuf = append(qt.resultBuf, genTestSearchResultData(1, 10, schemapb.DataType_Float, testFloatField, fieldNameId[testFloatField], false))
 		err := qt.PostExecute(context.TODO())
 		assert.NoError(t, err)
 		assert.Equal(t, []int64{10}, qt.result.Results.Topks)
@@ -862,8 +857,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 		err = qt.PreExecute(ctx)
 		assert.NoError(t, err)
 
-		assert.NotNil(t, qt.resultBuf)
-		qt.resultBuf.Insert(genTestSearchResultData(1, 10, schemapb.DataType_Float, testFloatField, fieldNameId[testFloatField], false))
+		qt.resultBuf = append(qt.resultBuf, genTestSearchResultData(1, 10, schemapb.DataType_Float, testFloatField, fieldNameId[testFloatField], false))
 		err := qt.PostExecute(context.TODO())
 		assert.NoError(t, err)
 		assert.Equal(t, []int64{3}, qt.result.Results.Topks)
@@ -944,9 +938,8 @@ func TestSearchTask_PostExecute(t *testing.T) {
 		qt := getHybridSearchTaskWithRerank(t, collName, testFloatField, [][]string{{"sentence"}, {"sentence"}})
 		err = qt.PreExecute(ctx)
 		assert.NoError(t, err)
-		assert.NotNil(t, qt.resultBuf)
-		qt.resultBuf.Insert(&internalpb.SearchResults{})
-		qt.resultBuf.Insert(&internalpb.SearchResults{})
+		qt.resultBuf = append(qt.resultBuf, &internalpb.SearchResults{})
+		qt.resultBuf = append(qt.resultBuf, &internalpb.SearchResults{})
 		err := qt.PostExecute(context.TODO())
 		assert.NoError(t, err)
 	})
@@ -961,10 +954,9 @@ func TestSearchTask_PostExecute(t *testing.T) {
 		err = qt.PreExecute(ctx)
 		assert.Equal(t, qt.Nq, int64(2))
 		assert.NoError(t, err)
-		assert.NotNil(t, qt.resultBuf)
 		// All data are from the same subsearch
-		qt.resultBuf.Insert(genTestSearchResultData(2, 10, schemapb.DataType_Int64, testInt64Field, fieldNameId[testInt64Field], true))
-		qt.resultBuf.Insert(genTestSearchResultData(2, 10, schemapb.DataType_Int64, testInt64Field, fieldNameId[testInt64Field], true))
+		qt.resultBuf = append(qt.resultBuf, genTestSearchResultData(2, 10, schemapb.DataType_Int64, testInt64Field, fieldNameId[testInt64Field], true))
+		qt.resultBuf = append(qt.resultBuf, genTestSearchResultData(2, 10, schemapb.DataType_Int64, testInt64Field, fieldNameId[testInt64Field], true))
 		// rerank inputs
 		f1 := testutils.GenerateScalarFieldData(schemapb.DataType_Float, testFloatField, 20)
 		f1.FieldId = fieldNameId[testFloatField]
@@ -999,12 +991,11 @@ func TestSearchTask_PostExecute(t *testing.T) {
 		err = qt.PreExecute(ctx)
 		assert.Equal(t, qt.Nq, int64(2))
 		assert.NoError(t, err)
-		assert.NotNil(t, qt.resultBuf)
 		data1 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, testInt64Field, fieldNameId[testInt64Field], true)
 		data1.SubResults[0].ReqIndex = 0
 		data2 := genTestSearchResultData(2, 10, schemapb.DataType_Int64, testInt64Field, fieldNameId[testInt64Field], true)
 		data1.SubResults[0].ReqIndex = 2
-		qt.resultBuf.Insert(data2)
+		qt.resultBuf = append(qt.resultBuf, data2)
 
 		// rerank inputs
 		f1 := testutils.GenerateScalarFieldData(schemapb.DataType_Float, testFloatField, 20)
@@ -1047,7 +1038,7 @@ func TestSearchTask_PostExecute(t *testing.T) {
 		data1.SubResults[0].ReqIndex = 0
 		data2 := genTestSearchResultData(2, 10, schemapb.DataType_Int32, testInt32Field, fieldNameId[testInt32Field], true)
 		data1.SubResults[0].ReqIndex = 2
-		qt.resultBuf.Insert(data2)
+		qt.resultBuf = append(qt.resultBuf, data2)
 
 		f1 := testutils.GenerateScalarFieldData(schemapb.DataType_Int32, testInt32Field, 20)
 		f1.FieldId = fieldNameId[testInt32Field]
@@ -1494,7 +1485,7 @@ func TestSearchTask_PreExecute(t *testing.T) {
 		assert.NoError(t, st.PreExecute(ctx))
 		assert.True(t, st.isIterator)
 		assert.Equal(t, enqueueTs, st.GetMvccTimestamp())
-		st.resultBuf.Insert(&internalpb.SearchResults{})
+		st.resultBuf = append(st.resultBuf, &internalpb.SearchResults{})
 		require.NoError(t, st.PostExecute(context.TODO()))
 		assert.Equal(t, enqueueTs, st.result.GetSessionTs())
 	})
