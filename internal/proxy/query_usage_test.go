@@ -137,14 +137,14 @@ func TestSearchReportsOneUsageValue(t *testing.T) {
 		attempts := 0
 		var cancel context.CancelFunc
 		var fail error
-		mockey.Mock((*Proxy).search).To(func(_ *Proxy, ctx context.Context, _ *milvuspb.SearchRequest, _ requestUsage, _, _, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
+		mockey.Mock((*Proxy).search).To(func(_ *Proxy, ctx context.Context, _ *milvuspb.SearchRequest, _ requestUsage, _ bool, _ map[string]uint64, _ bool) (*milvuspb.SearchResults, bool, bool, map[string]uint64, error) {
 			meter := querymeter.SearchUsageFromContext(ctx)
 			require.NotNil(t, meter)
 			attempts++
 			require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 40}))
 			if attempts == 1 {
 				err := merr.WrapErrInconsistentRequery("retry after receiving the ANN reads")
-				return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, false, err
+				return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, nil, err
 			}
 			require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 10}))
 			if cancel != nil {
@@ -153,7 +153,7 @@ func TestSearchReportsOneUsageValue(t *testing.T) {
 			return &milvuspb.SearchResults{
 				Status:  merr.Status(fail),
 				Results: &schemapb.SearchResultData{Scores: []float32{1, 2, 3}},
-			}, false, false, false, fail
+			}, false, false, nil, fail
 		}).Build()
 
 		response, err := node.Search(t.Context(), request)
@@ -251,7 +251,7 @@ func TestSearchUsageCanceledDuringResponseSizing(t *testing.T) {
 						Status:  merr.Success(),
 						Results: &schemapb.SearchResultData{Scores: []float32{1, 2}},
 					}
-					mockey.Mock((*Proxy).search).Return(result, false, false, false, nil).Build()
+					mockey.Mock((*Proxy).search).Return(result, false, false, nil, nil).Build()
 					mockey.Mock((*Proxy).hybridSearch).Return(result, false, false, nil).Build()
 					var operatorCanceled bool
 					mockey.Mock(storage.LogicalSearchResultBytes).To(func(*schemapb.SearchResultData, *schemapb.CollectionSchema) (uint64, error) {

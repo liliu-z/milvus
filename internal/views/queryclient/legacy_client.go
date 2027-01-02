@@ -50,6 +50,9 @@ type LegacySearchRequest struct {
 	// BarrierMVCC fixes a scalar snapshot and actively establishes WAL coverage.
 	// Mutually exclusive with MVCC. Zero preserves ordinary consistency sampling.
 	BarrierMVCC uint64
+	// ShardBarrierMVCC replaces BarrierMVCC for the vchannels it holds, to read
+	// each shard at the snapshot an earlier search used there.
+	ShardBarrierMVCC map[string]uint64
 	// SingleRead tells the planner that no separately planned read is combined
 	// with this one. Only planning uses it; Req keeps the user's level.
 	SingleRead bool
@@ -59,6 +62,13 @@ type LegacySearchRequest struct {
 	ReduceStreamChunkBytes int
 	// RetryErrors retain failed workers from earlier whole-Proxy stream attempts.
 	RetryErrors []error
+}
+
+func (r *LegacySearchRequest) barrierMVCC(vchannel string) uint64 {
+	if barrier, ok := r.ShardBarrierMVCC[vchannel]; ok {
+		return barrier
+	}
+	return r.BarrierMVCC
 }
 
 type LegacySearchResult struct {
@@ -228,7 +238,7 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 				VChannel:        vchannels[i],
 				Req:             req.Req,
 				MVCC:            req.MVCC,
-				BarrierMVCC:     req.BarrierMVCC,
+				BarrierMVCC:     req.barrierMVCC(vchannels[i]),
 				SingleRead:      req.SingleRead,
 				Reducer:         collector,
 			})
@@ -321,7 +331,7 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 				VChannel:        vchannels[i],
 				Req:             req.Req,
 				MVCC:            req.MVCC,
-				BarrierMVCC:     req.BarrierMVCC,
+				BarrierMVCC:     req.barrierMVCC(vchannels[i]),
 				SingleRead:      req.SingleRead,
 				retryErrors:     req.RetryErrors,
 				setupCtx:        setupCtx,

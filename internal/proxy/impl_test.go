@@ -710,7 +710,7 @@ func TestSlowQueriesWithSameBeginTs(t *testing.T) {
 		_, _, err := node.query(ctx, qt, trace.SpanFromContext(ctx))
 		require.NoError(t, err)
 	}
-	_, _, _, _, err := node.search(ctx, &milvuspb.SearchRequest{Nq: 1}, node.requestUsage(), false, false, false)
+	_, _, _, _, err := node.search(ctx, &milvuspb.SearchRequest{Nq: 1}, node.requestUsage(), false, nil, false)
 	require.NoError(t, err)
 	_, _, _, err = node.hybridSearch(ctx, &milvuspb.HybridSearchRequest{
 		Requests: []*milvuspb.SearchRequest{{Nq: 1}},

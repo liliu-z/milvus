@@ -2709,15 +2709,15 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 	optimizedSearch := true
 	resultSizeInsufficient := false
 	isTopkReduce := false
-	isRecallEvaluation := false
+	var recallSnapshot map[string]uint64
 	countFeatures := true
 	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), isSearchIteratorRequest(request), func(ctx context.Context) (bool, error) {
-		rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, countFeatures)
+		rsp, resultSizeInsufficient, isTopkReduce, recallSnapshot, err = node.search(ctx, request, reporting, optimizedSearch, nil, countFeatures)
 		countFeatures = false
 		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
 			// without optimize search
 			optimizedSearch = false
-			rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, false)
+			rsp, resultSizeInsufficient, isTopkReduce, recallSnapshot, err = node.search(ctx, request, reporting, optimizedSearch, nil, false)
 			metrics.ProxyRetrySearchCount.WithLabelValues(
 				strconv.FormatInt(paramtable.GetNodeID(), 10),
 				metrics.SearchLabel,
@@ -2738,9 +2738,9 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 			return errors.Is(err, merr.ErrInconsistentRequery), err
 		}
 		// search for ground truth and compute recall
-		if isRecallEvaluation && merr.Ok(rsp.GetStatus()) {
+		if recallSnapshot != nil && merr.Ok(rsp.GetStatus()) {
 			var rspGT *milvuspb.SearchResults
-			rspGT, _, _, _, err = node.search(ctx, request, reporting, false, true, false)
+			rspGT, _, _, _, err = node.search(ctx, request, reporting, false, recallSnapshot, false)
 			metrics.ProxyRecallSearchCount.WithLabelValues(
 				strconv.FormatInt(paramtable.GetNodeID(), 10),
 				metrics.SearchLabel,
@@ -2765,7 +2765,10 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 // Proxy can run the same request through this function again -- the
 // un-optimized retry, the recall-evaluation ground truth, a retry.Handle
 // re-entry -- and those runs must not move the feature counters again.
-func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, reporting requestUsage, optimizedSearch, isRecallEvaluation, countFeatures bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
+//
+// recallSnapshot is nil except for the recall-evaluation ground truth, which
+// passes what the evaluated run returned: SearchTask.RecallSnapshot.
+func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, reporting requestUsage, optimizedSearch bool, recallSnapshot map[string]uint64, countFeatures bool) (*milvuspb.SearchResults, bool, bool, map[string]uint64, error) {
 	ctx, finishAttempt := extension.BeginDQLAttempt(ctx)
 	defer finishAttempt()
 	metrics.GetStats(ctx).
@@ -2784,7 +2787,7 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &milvuspb.SearchResults{
 			Status: merr.Status(err),
-		}, false, false, false, nil
+		}, false, false, nil, nil
 	}
 
 	method := "Search"
@@ -2807,13 +2810,13 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 	if err != nil {
 		return &milvuspb.SearchResults{
 			Status: merr.Status(err),
-		}, false, false, false, err
+		}, false, false, nil, err
 	}
 
 	usage := querymeter.SearchUsageFromContext(ctx)
 	validData, err := node.transformSearchByPK(ctx, request, searchByPK)
 	if err != nil {
-		return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, false, nil
+		return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, nil, nil
 	}
 	// If all IDs have null vectors (Nq == 0), return empty results without executing search
 	if len(validData) > 0 && request.GetNq() == 0 {
@@ -2827,10 +2830,12 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 				Ids:        &schemapb.IDs{},
 				Topks:      make([]int64, len(validData)),
 			},
-		}, false, false, false, nil
+		}, false, false, nil, nil
 	}
 
+	isRecallEvaluation := recallSnapshot != nil
 	qt := NewSearchTask(ctx, node, node.sched, request, optimizedSearch, isRecallEvaluation, tr)
+	qt.SetShardBarriers(recallSnapshot)
 	qt.SetCountFeatures(countFeatures)
 	qt.CollectSearchReadUsage = usage != nil
 	if searchByPK == nil && !isRecallEvaluation {
@@ -2876,7 +2881,7 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 
 		return &milvuspb.SearchResults{
 			Status: merr.Status(err),
-		}, false, false, false, nil
+		}, false, false, nil, nil
 	}
 	tr.CtxRecord(ctx, "search request enqueue")
 
@@ -2895,7 +2900,7 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 
 		return &milvuspb.SearchResults{
 			Status: merr.Status(err),
-		}, false, false, false, err
+		}, false, false, nil, err
 	}
 
 	span := tr.CtxRecord(ctx, "wait search result")
@@ -2969,7 +2974,7 @@ func (node *Proxy) search(ctx context.Context, request *milvuspb.SearchRequest, 
 		}
 	}
 	succeeded = true
-	return qt.Result(), qt.ResultSizeInsufficient(), qt.IsTopkReduce(), qt.IsRecallEvaluation(), nil
+	return qt.Result(), qt.ResultSizeInsufficient(), qt.IsTopkReduce(), qt.RecallSnapshot(), nil
 }
 
 func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSearchRequest) (retResp *milvuspb.SearchResults, retErr error) {

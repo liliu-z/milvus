@@ -369,13 +369,17 @@ var (
 	_ queryreducestream.ReduceStream  = (*fakeLegacyQueryStream)(nil)
 )
 
-// Proxy learns only from the result of a search that the query hook evaluates its
-// recall, which compares it with a second search. It must read again as one of two.
-func TestSearchTaskReadsAgainForRecallEvaluation(t *testing.T) {
+// The query hook chooses to evaluate the recall after the search is planned. That
+// search is read once, and the ground truth gets a barrier for each of its shards.
+func TestSearchTaskRecallSnapshot(t *testing.T) {
+	plans := []queryclient.ShardPlan{
+		{ShardID: qviews.ShardID{VChannel: "first"}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 20, TransformingTimetick: 10}},
+		{ShardID: qviews.ShardID{VChannel: "second"}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 30, TransformingTimetick: 40}},
+	}
 	for _, mode := range []string{"batch", "stream", "hybrid stream"} {
 		for _, singleRead := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/single=%t", mode, singleRead), func(t *testing.T) {
-				legacy := &fakeLegacyQueryClient{} // One attempt only: reading again is not a retry.
+				legacy := &fakeLegacyQueryClient{maxRetries: 3}
 				task := newQueryViewSearchTask(t, legacy, 1)
 				if mode == "batch" {
 					require.NoError(t, paramtable.Get().Save(paramtable.Get().ProxyCfg.EnableReduceStream.Key, "false"))
@@ -388,44 +392,45 @@ func TestSearchTaskReadsAgainForRecallEvaluation(t *testing.T) {
 				if singleRead {
 					task.MarkSingleRead()
 				}
-				var sent []bool
-				legacy.search = func(attempt int) (*queryclient.LegacySearchResult, error) {
-					sent = append(sent, legacy.lastSearchRequest.SingleRead)
-					chunk := newFinalSearchChunk([]int64{int64(attempt)}, []float32{.9}, "channel")
-					chunk.IsRecallEvaluation = true
-					stream := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: chunk}}}
-					switch mode {
-					case "batch":
-						return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{chunk}}, nil
-					case "stream":
-						return &queryclient.LegacySearchResult{Stream: stream}, nil
-					default:
-						return &queryclient.LegacySearchResult{SubStreams: []searchreducestream.ReduceStream{stream}}, nil
-					}
-				}
-				require.NoError(t, task.Execute(t.Context()))
-
-				if singleRead {
-					require.Equal(t, []bool{true, false}, sent)
-				} else {
-					require.Equal(t, []bool{false}, sent)
-				}
-				var ids *schemapb.IDs
+				// The snapshot that one worker reports is not that of the plan.
+				chunk := newFinalSearchChunk([]int64{1}, []float32{.9}, "first")
+				chunk.ChannelsMvcc = map[string]uint64{"first": 10}
+				chunk.IsRecallEvaluation = true
+				stream := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: chunk}}}
+				legacy.searchResult = &queryclient.LegacySearchResult{Plans: plans}
 				switch mode {
 				case "batch":
-					results := task.resultBuf.Collect()
-					require.Len(t, results, 1)
-					ids = results[0].GetResultData().GetIds()
+					legacy.searchResult.Results = []*internalpb.SearchResults{chunk}
 				case "stream":
-					require.True(t, task.IsRecallEvaluation())
-					ids = task.reducedResult.GetResults().GetIds()
+					legacy.searchResult.Stream = stream
 				default:
-					ids = task.reducedSubResults[0].GetResults().GetIds()
+					legacy.searchResult.SubStreams = []searchreducestream.ReduceStream{stream}
 				}
-				require.Equal(t, []int64{int64(len(sent))}, ids.GetIntId().GetData(), "only the last read counts")
+
+				require.NoError(t, task.Execute(t.Context()))
+				require.Equal(t, 1, legacy.searchCalled)
+				require.Equal(t, singleRead, legacy.lastSearchRequest.SingleRead)
+				require.Empty(t, legacy.lastSearchRequest.ShardBarrierMVCC)
+				if mode == "batch" {
+					task.isRecallEvaluation = true // PostExecute collects it.
+				}
+				barriers := map[string]uint64{}
+				if singleRead {
+					barriers = map[string]uint64{"first": 20, "second": 40}
+				}
+				require.Equal(t, barriers, task.RecallSnapshot())
+				task.isRecallEvaluation = false
+				require.Nil(t, task.RecallSnapshot())
 			})
 		}
 	}
+
+	legacy := &fakeLegacyQueryClient{err: merr.WrapErrServiceInternalMsg("stop")}
+	task := newQueryViewSearchTask(t, legacy, 1)
+	task.SetShardBarriers(map[string]uint64{"first": 20})
+	require.Error(t, task.Execute(t.Context()))
+	require.Equal(t, map[string]uint64{"first": 20}, legacy.lastSearchRequest.ShardBarrierMVCC)
+	require.False(t, legacy.lastSearchRequest.SingleRead)
 }
 
 func newQueryViewSearchTask(t *testing.T, legacy queryclient.LegacyClient, topK int64) *SearchTask {

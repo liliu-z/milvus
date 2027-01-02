@@ -137,6 +137,41 @@ func TestLegacyClientSendsSingleReadToPlanner(t *testing.T) {
 	}
 }
 
+// A shard without a barrier of its own takes that of the request, or none.
+func TestLegacySearchPlansEachShardAtItsBarrier(t *testing.T) {
+	vchannels := []string{"first", "second", "third"}
+	for _, streaming := range []bool{false, true} {
+		for _, shared := range []uint64{0, 50} {
+			t.Run(fmt.Sprintf("streaming=%t/shared=%d", streaming, shared), func(t *testing.T) {
+				var planned sync.WaitGroup
+				planned.Add(len(vchannels))
+				var mu sync.Mutex
+				barriers := make(map[string]uint64)
+				planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					mu.Lock()
+					barriers[shard.VChannel] = req.GetBarrierMvcc()
+					mu.Unlock()
+					planned.Done()
+					planned.Wait() // The first failure cancels the other shards.
+					return nil, errors.New("stop")
+				}}
+				client := newLegacyClient(ViewQueryClientConfig{MaxRetries: 1}, planner, &legacyServiceClient{}, &legacyResolver{vchannels: vchannels})
+				for _, vchannel := range vchannels {
+					client.shardClient.replicas.channels[vchannel] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}}}}
+				}
+
+				_, err := client.Search(t.Context(), &LegacySearchRequest{
+					AllowStreaming: streaming, ReduceStreamChunkBytes: 1024, BarrierMVCC: shared,
+					ShardBarrierMVCC: map[string]uint64{"first": 100, "second": 200},
+					Req:              &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1, ConsistencyLevel: commonpb.ConsistencyLevel_Bounded},
+				})
+				require.ErrorContains(t, err, "stop")
+				require.Equal(t, map[string]uint64{"first": 100, "second": 200, "third": shared}, barriers)
+			})
+		}
+	}
+}
+
 func TestOpenVchannelStreamsCancelsLateRegistration(t *testing.T) {
 	primaryErr := errors.New("vchannel failed")
 	failed := make(chan struct{})
