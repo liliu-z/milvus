@@ -1799,8 +1799,11 @@ TEST(SortedIndexArtifactTest, BlockedPkBoundaryUsesLatestPassingOffset) {
 // a scan of the rows returns, in heap memory and in a mapped file.
 template <typename T>
 void
-CheckFirstNAgainstScan(std::string_view name, auto make_key) {
-    constexpr size_t rows = 20011;
+CheckFirstNAgainstScan(std::string_view name,
+                       auto make_key,
+                       size_t rows,
+                       const std::vector<size_t>& visible_rows,
+                       const std::vector<int64_t>& small_limits) {
     std::mt19937_64 rng(57889);
     const auto& backend = ScalarReaderBackends().Get<T>(name);
     for (const size_t distinct : {size_t{400}, 8 * rows}) {
@@ -1827,8 +1830,7 @@ CheckFirstNAgainstScan(std::string_view name, auto make_key) {
             readers.push_back(OpenSortedRows(packed, params, mmap, mmap)
                                   ->CreateReader(nullptr));
         }
-        for (const size_t visible :
-             {0, 1, 2, 30, 150, 300, 1250, 1251, 2501, 2502, 10000, 20011}) {
+        for (const auto visible : visible_rows) {
             for (const bool largest : {false, true}) {
                 constexpr size_t offset = 3;
                 TargetBitmap mask(rows + 5000, true);
@@ -1856,12 +1858,8 @@ CheckFirstNAgainstScan(std::string_view name, auto make_key) {
                         all.push_back(entry.second);
                     }
                     const auto keys = static_cast<int64_t>(all.size());
-                    // Some small limit is filled right where a try to walk
-                    // ends, before it can tell whether more keys follow.
-                    std::vector<int64_t> limits{-1, keys - 1, keys, keys + 1};
-                    for (int64_t limit = 0; limit <= 12; ++limit) {
-                        limits.push_back(limit);
-                    }
+                    auto limits = small_limits;
+                    limits.insert(limits.end(), {-1, keys - 1, keys, keys + 1});
                     for (const auto limit : limits) {
                         SCOPED_TRACE(::testing::Message()
                                      << distinct << "/" << visible << "/"
@@ -1885,12 +1883,99 @@ CheckFirstNAgainstScan(std::string_view name, auto make_key) {
 }
 
 TEST(SortedIndexArtifactTest, FirstNMatchesScanAtAnyDensity) {
-    CheckFirstNAgainstScan<int64_t>("SortedInt64", [](size_t i) {
+    const auto number = [](size_t i) {
         return static_cast<int64_t>(i) * 977 - 1'000'000;
-    });
-    CheckFirstNAgainstScan<std::string_view>("SortedVarchar", [](size_t i) {
+    };
+    const auto string = [](size_t i) {
         return "key-" + std::to_string(i * 977);
-    });
+    };
+    // Some small limit is filled right where a try to walk ends, before it can
+    // tell whether more keys follow.
+    std::vector<int64_t> limits(13);
+    std::iota(limits.begin(), limits.end(), 0);
+    size_t rows = 20011;
+    std::vector<size_t> visible{
+        0, 1, 2, 30, 150, 300, 1250, 1251, 2501, 2502, 10000, rows};
+    CheckFirstNAgainstScan<int64_t>(
+        "SortedInt64", number, rows, visible, limits);
+    CheckFirstNAgainstScan<std::string_view>(
+        "SortedVarchar", string, rows, visible, limits);
+    // Limits that take the walk past its first try.
+    rows = 300'000;
+    visible = {1500, 3000, 6000};
+    limits = {10, 46, 47, 48, 50, 60, 75, 100, 125, 150, 200};
+    CheckFirstNAgainstScan<int64_t>(
+        "SortedInt64", number, rows, visible, limits);
+    CheckFirstNAgainstScan<std::string_view>(
+        "SortedVarchar", string, rows, visible, limits);
+}
+
+// The first try to fill a limit walks 1/64 of the index, here 100 positions,
+// and ends among the copies of key 10 at positions 95 to 104. Showing each copy
+// alone puts it on both sides of the cut. The walk continues to the end, as
+// every later key is visible.
+template <typename T>
+void
+CheckFirstNAcrossTry(std::string_view name, auto make_key) {
+    constexpr size_t rows = 6400;
+    std::vector<size_t> row_at(rows);
+    std::iota(row_at.begin(), row_at.end(), 0);
+    std::shuffle(row_at.begin(), row_at.end(), std::mt19937_64(57889));
+    std::vector<owned_t<T>> values(rows);
+    for (size_t position = 0; position < rows; ++position) {
+        values[row_at[position]] = make_key((position + 5) / 10);
+    }
+    const ScalarTestData<T> data(values);
+    auto params =
+        ScalarReaderBackends().Get<T>(name).LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 6;
+    const auto reader =
+        OpenSortedRows(MakePackedArtifactBuffer(BuildRows(data, 6, params)),
+                       params)
+            ->CreateReader(nullptr);
+    const auto& pk = dynamic_cast<const IPkLookupReader<T>&>(*reader);
+    for (size_t before = 0; before < 4; ++before) {
+        for (size_t copies = 0; copies < 1 << 10; ++copies) {
+            TargetBitmap mask(rows, true);
+            std::vector<int64_t> all;
+            for (size_t key = 1; key <= before; ++key) {
+                all.push_back(row_at[key * 10]);
+                mask.reset(all.back());
+            }
+            int64_t latest = -1;
+            for (size_t copy = 0; copy < 10; ++copy) {
+                if (copies >> copy & 1) {
+                    const auto row = static_cast<int64_t>(row_at[95 + copy]);
+                    mask.reset(row);
+                    latest = std::max(latest, row);
+                }
+            }
+            if (latest >= 0) {
+                all.push_back(latest);
+            }
+            for (size_t position = 105; position < rows; ++position) {
+                mask.reset(row_at[position]);
+            }
+            for (size_t position = 105; position < 165; position += 10) {
+                const auto copy = row_at.begin() + position;
+                all.push_back(*std::max_element(copy, copy + 10));
+            }
+            for (size_t limit = 1; limit <= before + 3; ++limit) {
+                ASSERT_EQ(pk.FindFirstN(limit, mask.view()),
+                          std::make_pair(std::vector<int64_t>(
+                                             all.begin(), all.begin() + limit),
+                                         true))
+                    << before << "/" << copies << "/" << limit;
+            }
+        }
+    }
+}
+
+TEST(SortedIndexArtifactTest, FirstNContinuesAmongCopiesOfAKey) {
+    CheckFirstNAcrossTry<int64_t>(
+        "SortedInt64", [](size_t i) { return static_cast<int64_t>(i); });
+    CheckFirstNAcrossTry<std::string_view>(
+        "SortedVarchar", [](size_t i) { return std::to_string(1000 + i); });
 }
 
 // Past 2^22 rows a sorted position needs one more digit than a smaller index.
@@ -1928,6 +2013,40 @@ TEST(SortedIndexArtifactTest, FirstNOrdersPositionsOfALargeIndex) {
     EXPECT_EQ(pk.FindFirstN(0, mask.view()), std::make_pair(expected, false));
 }
 
+// A walk in parts of any size, whatever they cut and whether or not they find a
+// key, appends what one walk does.
+TEST(SortedIndexArtifactTest, NumericPkWalkContinuesAnywhere) {
+    const std::vector<IndexStructure<int64_t>> entries{
+        {1, 3}, {2, 0}, {2, 6}, {2, 2}, {3, 5}, {4, 4}, {4, 1}};
+    const sorted_reader_detail::SortedStorageView<int64_t> view(
+        {.data = entries.data(), .size = entries.size()});
+    for (size_t visible = 0; visible < 1 << 7; ++visible) {
+        TargetBitmap mask(entries.size(), true);
+        for (size_t row = 0; row < entries.size(); ++row) {
+            mask[row] = !(visible >> row & 1);
+        }
+        for (const size_t cap : {size_t{1}, size_t{2}, size_t{3}, SIZE_MAX}) {
+            std::vector<int64_t> expected;
+            std::optional<int64_t> tail;
+            const bool more =
+                view.AppendPkOffsets(mask.view(), cap, expected, tail);
+            for (size_t steps = 1; steps < entries.size(); ++steps) {
+                std::vector<int64_t> rows;
+                tail.reset();
+                size_t position = 0;
+                bool found = false;
+                while (!found && position < entries.size()) {
+                    found = view.AppendPkOffsets(
+                        mask.view(), cap, rows, tail, steps, &position);
+                }
+                EXPECT_EQ(std::make_pair(rows, found),
+                          std::make_pair(expected, more))
+                    << visible << "/" << cap << "/" << steps;
+            }
+        }
+    }
+}
+
 TEST(SortedIndexArtifactTest, StringPkStepsCountPostings) {
     constexpr size_t rows = 1000;
     SortedStringPostingList frequent;
@@ -1938,9 +2057,21 @@ TEST(SortedIndexArtifactTest, StringPkStepsCountPostings) {
         {SortedStringLayout::FromHeap({"a", "b"}, {frequent, {0}}, rows)});
     TargetBitmap mask(rows, true);
     mask.reset(0);
-    EXPECT_TRUE(view.FindFirstN(0, mask.view(), rows - 1).first.empty());
-    EXPECT_EQ(view.FindFirstN(0, mask.view(), rows).first,
-              std::vector<int64_t>{0});
+    std::vector<int64_t> found;
+    std::optional<std::string> tail;
+    size_t position = 0;
+    const auto walk = [&](size_t steps) {
+        return view.AppendPkOffsets(
+            mask.view(), SIZE_MAX, found, tail, steps, &position);
+    };
+    // The first value has rows - 1 postings.
+    EXPECT_FALSE(walk(rows - 2));
+    EXPECT_EQ(position, 0);
+    EXPECT_FALSE(walk(rows - 1));
+    EXPECT_EQ(position, 1);
+    EXPECT_TRUE(found.empty());
+    EXPECT_FALSE(walk(1));
+    EXPECT_EQ(found, std::vector<int64_t>{0});
 }
 
 TEST(SortedIndexArtifactTest, BlockedPredicatesMatchLegacyOnInterleavedRows) {
