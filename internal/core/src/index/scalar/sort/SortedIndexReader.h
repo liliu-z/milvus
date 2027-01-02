@@ -476,7 +476,8 @@ class SortedStorageView<std::string_view> {
     bool
     Contain(const std::string_view& value) const;
 
-    // As for the numeric view. An entry is a unique value with its postings.
+    // As for the numeric view. An entry is a row in a value's postings, and a
+    // value that exceeds the remaining steps ends the visit.
     bool
     AppendPkOffsets(const BitsetTypeView& mask,
                     size_t cap,

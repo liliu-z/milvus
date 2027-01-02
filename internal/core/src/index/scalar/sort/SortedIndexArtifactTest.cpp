@@ -39,6 +39,7 @@
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/Meta.h"
 #include "cachinglayer/Manager.h"
+#include "cachinglayer/lrucache/DList.h"
 #include "index/scalar/sort/BlockedSortedIndex.h"
 #include "index/scalar/sort/SortedBlockTranslator.h"
 #include "index/scalar/sort/SortedIndexArtifact.h"
@@ -1940,6 +1941,158 @@ TEST(SortedIndexArtifactTest, FirstNOfFewRowsReadsNoUnrelatedBlock) {
     }
     check("SortedVarchar", ScalarTestData<std::string_view>(strings), 1, 0);
     check("SortedInt64", ScalarTestData<int64_t>(numbers), 2, 1);
+}
+
+// Two key blocks and two forward blocks in a cache of their own. The sizes are
+// declared, not allocated. Row r holds key r.
+struct TwoBlockPkIndex {
+    using T = int64_t;
+    using Directory = SortedBlockDirectory<T>;
+    using Translator = SortedBlockTranslator<T>;
+    static constexpr size_t kBlock = 1024;
+    static constexpr size_t kRows = 2 * kBlock;
+    static constexpr int64_t kKeyBytes = 8 << 20;
+    static constexpr int64_t kForwardBytes = 5 << 20;
+
+    std::vector<IndexStructure<T>> entries;
+    std::vector<int32_t> positions = std::vector<int32_t>(kRows);
+    std::vector<size_t> reads;
+    std::shared_ptr<cachinglayer::internal::DList> cache;
+    std::shared_ptr<Directory> directory = std::make_shared<Directory>();
+
+    explicit TwoBlockPkIndex(int64_t capacity) {
+        for (size_t row = 0; row < kRows; ++row) {
+            entries.emplace_back(static_cast<T>(row), row);
+            positions[row] = static_cast<int32_t>(row);
+        }
+        std::vector<Translator::Size> sizes;
+        for (const bool forward : {false, true}) {
+            const auto bytes = forward ? kForwardBytes : kKeyBytes;
+            for (size_t i = 0; i < 2; ++i) {
+                auto& blocks = forward ? directory->forward : directory->keys;
+                blocks.push_back({.id = sizes.size(),
+                                  .start = i * kBlock,
+                                  .count = kBlock,
+                                  .bytes = static_cast<size_t>(bytes),
+                                  .valid_count = kBlock});
+                sizes.push_back({bytes, {bytes, 0}});
+            }
+        }
+        directory->valid_count = kRows;
+        directory->pin_budget = 4 * kKeyBytes;
+        auto load = [this](size_t begin, size_t end, OpContext*)
+            -> folly::coro::Task<std::unique_ptr<Translator::Batch>> {
+            auto batch = std::make_unique<Translator::Batch>();
+            for (auto id = begin; id < end; ++id) {
+                reads.push_back(id);
+                const auto start = id % 2 * kBlock;
+                SortedIndexStorage<T>::OpenArgs args;
+                if (id < 2) {
+                    args.storage.data = entries.data() + start;
+                    args.storage.size = kBlock;
+                    args.storage.data_heap_bytes = kKeyBytes;
+                } else {
+                    args.state.valid_bitset =
+                        std::make_shared<TargetBitmap>(kBlock, true);
+                    args.state.idx_to_offsets = positions.data() + start;
+                    args.state.idx_to_offsets_size = kBlock;
+                    args.state.idx_to_offsets_heap_bytes = kForwardBytes;
+                }
+                batch->push_back(
+                    std::make_unique<Directory::Cell>(std::move(args)));
+            }
+            co_return batch;
+        };
+        const cachinglayer::ResourceUsage limit{capacity, 0};
+        cache = std::make_shared<cachinglayer::internal::DList>(
+            true, limit, limit, limit, cachinglayer::EvictionConfig{});
+        // A load that does not fit fails after the timeout.
+        directory->slot = std::make_shared<Directory::Slot>(
+            std::make_unique<Translator>(
+                TestIndexCacheConfig(), std::move(sizes), false, load),
+            cache.get(),
+            true,
+            true,
+            false,
+            std::chrono::seconds(2),
+            std::chrono::seconds(2));
+    }
+
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit, const std::vector<int64_t>& visible) {
+        reads.clear();
+        TargetBitmap mask(kRows, true);
+        for (const auto row : visible) {
+            mask.reset(row);
+        }
+        IndexMetadata meta;
+        meta.count = kRows;
+        meta.caps.value_lookup = true;
+        return BlockedSortedReader<T>(directory, meta, nullptr)
+            .FindFirstN(limit, mask.view());
+    }
+};
+
+TEST(SortedIndexArtifactTest, FirstNOfFewRowsPinsOneKeyBlockAtATime) {
+    // Room for one key block and its load, but not for two key blocks.
+    TwoBlockPkIndex index(TwoBlockPkIndex::kKeyBytes * 7 / 4);
+    const std::vector<int64_t> visible{5, 1030};
+    for (int round = 0; round < 2; ++round) {
+        EXPECT_EQ(index.FindFirstN(0, visible), std::make_pair(visible, false));
+    }
+}
+
+TEST(SortedIndexArtifactTest, FirstNUnderLimitKeepsEarlyStopOnColdRowMap) {
+    const std::vector<int64_t> visible{20, 21};
+    const auto first = std::make_pair(std::vector<int64_t>{20}, true);
+    {
+        // The rows lie behind the steps tried. The first key block has them,
+        // the row map would take two more reads.
+        TwoBlockPkIndex index(1 << 30);
+        EXPECT_EQ(index.FindFirstN(1, visible), first);
+        EXPECT_EQ(index.reads, (std::vector<size_t>{0}));
+    }
+    {
+        // Without a limit the map saves the second key block.
+        TwoBlockPkIndex index(1 << 30);
+        EXPECT_EQ(index.FindFirstN(0, visible), std::make_pair(visible, false));
+        EXPECT_EQ(index.reads, (std::vector<size_t>{2, 3, 0}));
+        EXPECT_EQ(index.FindFirstN(1, visible), first);
+        EXPECT_TRUE(index.reads.empty());
+    }
+}
+
+TEST(SortedIndexArtifactTest, FirstNUnderLimitKeepsFrequentFirstKey) {
+    // Key "a" alone exceeds the steps tried, the next key blocks do not.
+    WindowedStringIndex index;
+    auto reader = index.Reader(true);
+    TargetBitmap mask(WindowedStringIndex::kRows, true);
+    for (const size_t row : {0, 2048, 2049}) {
+        mask.reset(row);
+    }
+    EXPECT_EQ(reader.FindFirstN(1, mask.view()),
+              std::make_pair(std::vector<int64_t>{0}, true));
+    EXPECT_EQ(reader.FindFirstN(2, mask.view()),
+              std::make_pair(std::vector<int64_t>{0, 2048}, true));
+}
+
+TEST(SortedIndexArtifactTest, StringPkStepsCountPostings) {
+    constexpr size_t rows = 1000;
+    SortedStringPostingList frequent;
+    for (size_t row = 1; row < rows; ++row) {
+        frequent.push_back(row);
+    }
+    const sorted_reader_detail::SortedStorageView<std::string_view> view(
+        {SortedStringLayout::FromHeap({"a", "b"}, {frequent, {0}}, rows)});
+    TargetBitmap mask(rows, true);
+    mask.reset(0);
+    for (const size_t steps : {size_t{16}, rows}) {
+        std::vector<int64_t> found;
+        std::optional<std::string> tail;
+        EXPECT_FALSE(
+            view.AppendPkOffsets(mask.view(), SIZE_MAX, found, tail, steps));
+        EXPECT_EQ(found.size(), steps == rows ? 1 : 0);
+    }
 }
 
 TEST(SortedIndexArtifactTest, BlockedPredicatesMatchLegacyOnInterleavedRows) {

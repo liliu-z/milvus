@@ -131,12 +131,17 @@ class BlockedSortedReader final
         }
         const size_t cap = limit > 0 ? static_cast<size_t>(limit) : SIZE_MAX;
         const size_t count = Count();
-        const Interval all{0, keys.back().start + keys.back().count};
         auto steps = HasValueLookup()
                          ? sorted_reader_detail::PkWalkSteps(mask, count, cap)
                          : SIZE_MAX;
-        if (steps != SIZE_MAX &&
-            !ForwardFits(MatchingBlocks(Intervals{&all, 1}))) {
+        // Ordering saves reading all key blocks, unless a limit may end the
+        // walk in the first one. Then only one speculative batch is allowed.
+        std::vector<const Block*> saved;
+        if (steps == 0) {
+            const Interval all{0, keys.back().start + keys.back().count};
+            saved = MatchingBlocks(Intervals{&all, 1});
+        }
+        if (steps != SIZE_MAX && !ForwardFits(saved)) {
             steps = SIZE_MAX;
         }
         if (steps != 0) {
@@ -144,13 +149,15 @@ class BlockedSortedReader final
             rows.reserve(std::min(cap, mask.size()));
             std::optional<owned_t<T>> tail;
             for (const auto& block : keys) {
-                if (block.start >= steps) {
-                    break;
-                }
                 auto pin = blocks_->Pin(block.id, ctx_);
                 if (pin->values->AppendPkOffsets(
-                        mask, cap, rows, tail, steps - block.start)) {
+                        mask, cap, rows, tail, steps)) {
                     return {std::move(rows), true};
+                }
+                // A bounded walk may end inside a block, and the next one
+                // would skip what it left.
+                if (steps != SIZE_MAX) {
+                    break;
                 }
             }
             if (steps == SIZE_MAX) {
@@ -178,6 +185,8 @@ class BlockedSortedReader final
             std::move(hits), cap, [&](size_t position) {
                 if (!block || position >= block->start + block->count) {
                     block = &Locate(keys, position);
+                    // The next load may need the memory this pin holds.
+                    pin.reset();
                     pin = blocks_->Pin(block->id, ctx_);
                 }
                 return pin->values->ValueAt(position - block->start);

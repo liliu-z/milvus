@@ -1705,9 +1705,13 @@ SortedStorageView<std::string_view>::AppendPkOffsets(
     size_t steps) const {
     // A complete posting list belongs to exactly one dictionary block.
     return VisitLayout(*layout_, [&](const auto& layout) {
-        const auto count = std::min<size_t>(layout.UniqueCount(), steps);
+        const auto count = layout.UniqueCount();
         for (size_t i = 0; i < count; ++i) {
             const auto posting = layout.Posting(i);
+            if (posting.size > steps) {
+                return false;
+            }
+            steps -= posting.size;
             int64_t latest = -1;
             for (size_t j = 0; j < posting.size; ++j) {
                 const int64_t row = PostingRow(posting, j);
