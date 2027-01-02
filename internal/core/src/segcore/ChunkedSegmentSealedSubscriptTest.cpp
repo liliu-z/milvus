@@ -99,7 +99,7 @@ template <typename T>
 class SubscriptCase {
  public:
     SubscriptCase(DataType type, bool nullable, std::mt19937_64& rng)
-        : type_(type) {
+        : type_(type), nullable_(nullable) {
         auto schema = std::make_shared<Schema>();
         const auto pk = schema->AddDebugField("pk", DataType::INT64);
         field_id_ = schema->AddDebugField("value", type, nullable);
@@ -224,9 +224,12 @@ class SubscriptCase {
         const auto result =
             segment_->bulk_subscript(&op_ctx, field_id_, offsets.data(), count);
         const auto validity = GetFieldDataRowValidData(*result);
+        if (nullable_) {
+            ASSERT_EQ(validity.size(), count);
+        }
         for (int64_t i = 0; i < count; ++i) {
             const auto row = offsets[i];
-            if (validity.size() != 0) {
+            if (nullable_) {
                 ASSERT_EQ(validity[i], valid_[row]) << Label(i, row);
             }
             if (!valid_[row]) {
@@ -265,6 +268,7 @@ class SubscriptCase {
     }
 
     DataType type_;
+    bool nullable_;
     FieldId field_id_{0};
     std::unique_ptr<SegmentSealed> segment_;
     std::vector<T> values_;

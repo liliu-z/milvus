@@ -447,7 +447,8 @@ class RawTakeResult final : public ColumnInterface::TakeResult {
                 return false;
             }
             out.values = chunk->RawData();
-            out.string_offsets = chunk->Offsets();
+            out.string_offsets =
+                reinterpret_cast<const char*>(chunk->Offsets());
             return true;
         });
     }

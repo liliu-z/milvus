@@ -3538,7 +3538,11 @@ TEST(ColumnInterfaceTest, StringGatherMatchesItemAccess) {
     const auto items = take->Access<std::string_view>();
     for (size_t i = 0; i < std::size(offsets); ++i) {
         const auto& cell = gather->cells[gather->cell_indices[i]];
-        const auto* bounds = cell.string_offsets + gather->cell_offsets[i];
+        uint32_t bounds[2];
+        std::memcpy(
+            bounds,
+            cell.string_offsets + gather->cell_offsets[i] * sizeof(uint32_t),
+            sizeof(bounds));
         EXPECT_FALSE(cell.validity);
         const std::string_view value(cell.values + bounds[0],
                                      bounds[1] - bounds[0]);

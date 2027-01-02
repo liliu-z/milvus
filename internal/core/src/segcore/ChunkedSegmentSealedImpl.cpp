@@ -418,9 +418,13 @@ CopyTakenValues(const ColumnInterface::TakeResult& take,
                     const auto row = gather->cell_offsets[begin + i];
                     valid[i] = !cell.validity || cell.validity[row];
                     if (valid[i]) {
-                        const auto start = cell.string_offsets[row];
-                        values[i] = {cell.values + start,
-                                     cell.string_offsets[row + 1] - start};
+                        std::array<uint32_t, 2> bounds;
+                        std::memcpy(
+                            bounds.data(),
+                            cell.string_offsets + row * sizeof(uint32_t),
+                            sizeof(bounds));
+                        values[i] = {cell.values + bounds[0],
+                                     bounds[1] - bounds[0]};
                         __builtin_prefetch(values[i].data());
                     }
                 }

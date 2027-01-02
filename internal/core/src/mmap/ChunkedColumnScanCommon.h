@@ -296,11 +296,11 @@ struct TakeBatch {
 // that row as null. The addresses belong to the TakeResult.
 struct TakeGather {
     struct Cell {
-        // Row r starts at values + r * (width of the value), or for strings
-        // spans string_offsets[r] to string_offsets[r + 1]. Fixed-width values
-        // may be unaligned.
+        // Row r starts at values + r * (width of the value). For strings it
+        // spans offsets r and r + 1 of the uint32_t table at string_offsets.
+        // Values and offsets may be unaligned, so read them with memcpy.
         const char* values = nullptr;
-        const uint32_t* string_offsets = nullptr;
+        const char* string_offsets = nullptr;
         // Empty when every row of the Cell is valid.
         ValidityView validity;
     };
