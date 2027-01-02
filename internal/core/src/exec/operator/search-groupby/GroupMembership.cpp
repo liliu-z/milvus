@@ -32,6 +32,11 @@ namespace {
 template <typename T>
 using GroupKey = std::optional<T>;
 
+// Keys are compared in place, so a string row is never copied.
+template <typename T>
+using RawValue =
+    std::conditional_t<std::is_same_v<T, std::string>, std::string_view, T>;
+
 bool
 IsEligible(const TargetBitmap* base_filter, size_t offset) {
     return base_filter == nullptr || !(*base_filter)[offset];
@@ -64,8 +69,7 @@ ScanRawField(milvus::OpContext* op_ctx,
         return false;
     }
 
-    using Value =
-        std::conditional_t<std::is_same_v<T, std::string>, std::string_view, T>;
+    using Value = RawValue<T>;
     // Retain each Cell across bounded batches, as the legacy Raw reader did.
     auto cursor =
         column->Scan(op_ctx,
@@ -90,9 +94,9 @@ ScanRawField(milvus::OpContext* op_ctx,
         const auto* values = batch.values.template data_as<Value>();
         for (int64_t i = 0; i < batch.size; ++i) {
             if (batch.validity && !batch.validity[i]) {
-                visitor(offset + i, GroupKey<T>(std::nullopt));
+                visitor(offset + i, GroupKey<Value>(std::nullopt));
             } else {
-                visitor(offset + i, GroupKey<T>(T(values[i])));
+                visitor(offset + i, GroupKey<Value>(values[i]));
             }
         }
         offset += batch.size;
@@ -115,7 +119,8 @@ BuildGroupOffsets(milvus::OpContext* op_ctx,
                                              static_cast<size_t>(row_count))) {
         return std::nullopt;
     }
-    std::unordered_map<GroupKey<T>, size_t> group_ids;
+    // String keys borrow from `groups`.
+    std::unordered_map<GroupKey<RawValue<T>>, size_t> group_ids;
     for (size_t i = 0; i < groups.size(); ++i) {
         if (!group_ids.emplace(groups[i], i).second) {
             return std::nullopt;
